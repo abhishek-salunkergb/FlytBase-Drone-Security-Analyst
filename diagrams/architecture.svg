@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" font-family="Segoe UI, Inter, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="110%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.12"/>
+    </filter>
+  </defs>
+
+  <rect width="1280" height="720" fill="#f8fafc"/>
+  <text x="40" y="44" font-size="22" font-weight="700" fill="#0f172a">FlytBase Drone Security Analyst — System Architecture</text>
+  <text x="40" y="68" font-size="13" fill="#475569">Independent implementation (OpenCV · Telemetry · Thread-Safe SQLite WAL + FTS5 · Deterministic Rules · LangChain · FastAPI &amp; Streamlit)</text>
+
+  <!-- Stage 1: Ingestion -->
+  <rect x="40" y="105" width="220" height="90" rx="10" fill="#e0f2fe" stroke="#0284c7" stroke-width="2" filter="url(#shadow)"/>
+  <text x="150" y="138" text-anchor="middle" font-size="14" font-weight="700" fill="#0c4a6e">Video &amp; Simulated Input</text>
+  <text x="150" y="158" text-anchor="middle" font-size="12" fill="#0369a1">OpenCV VideoCapture</text>
+  <text x="150" y="176" text-anchor="middle" font-size="12" fill="#0369a1">SimulatedFrameInput Fallback</text>
+
+  <rect x="40" y="240" width="220" height="95" rx="10" fill="#e0f2fe" stroke="#0284c7" stroke-width="2" filter="url(#shadow)"/>
+  <text x="150" y="272" text-anchor="middle" font-size="14" font-weight="700" fill="#0c4a6e">Drone Telemetry</text>
+  <text x="150" y="292" text-anchor="middle" font-size="12" fill="#0369a1">Hover / Patrol Simulation</text>
+  <text x="150" y="310" text-anchor="middle" font-size="12" fill="#0369a1">bisect_left Timestamp Match</text>
+
+  <!-- Stage 2: Perception & VLM -->
+  <rect x="330" y="95" width="250" height="125" rx="10" fill="#ede9fe" stroke="#7c3aed" stroke-width="2" filter="url(#shadow)"/>
+  <text x="455" y="124" text-anchor="middle" font-size="14" font-weight="700" fill="#4c1d95">Vision &amp; Spatial Core</text>
+  <text x="455" y="146" text-anchor="middle" font-size="12" fill="#5b21b6">ColorShapeDetector / Ultralytics</text>
+  <text x="455" y="166" text-anchor="middle" font-size="12" fill="#5b21b6">IoUCentroidTracker (track_id)</text>
+  <text x="455" y="186" text-anchor="middle" font-size="12" fill="#5b21b6">SpatialMonitor (video-time dwell,</text>
+  <text x="455" y="203" text-anchor="middle" font-size="12" fill="#5b21b6">zones, lines, near-miss)</text>
+
+  <rect x="330" y="250" width="250" height="90" rx="10" fill="#ede9fe" stroke="#7c3aed" stroke-width="2" filter="url(#shadow)"/>
+  <text x="455" y="280" text-anchor="middle" font-size="14" font-weight="700" fill="#4c1d95">VLMClient (20s timeout)</text>
+  <text x="455" y="300" text-anchor="middle" font-size="12" fill="#5b21b6">GeminiVLMClient / OpenAIVLMClient</text>
+  <text x="455" y="318" text-anchor="middle" font-size="12" fill="#5b21b6">Honest UnavailableVLM Fallback</text>
+
+  <!-- Stage 3: Linking & Rules -->
+  <rect x="650" y="95" width="260" height="105" rx="10" fill="#fef3c7" stroke="#d97706" stroke-width="2" filter="url(#shadow)"/>
+  <text x="780" y="125" text-anchor="middle" font-size="14" font-weight="700" fill="#78350f">CrossFrameEntityLinker</text>
+  <text x="780" y="147" text-anchor="middle" font-size="12" fill="#92400e">confirmed_track (conf = 1.0)</text>
+  <text x="780" y="165" text-anchor="middle" font-size="12" fill="#92400e">probable_match (conf &lt;= 0.90)</text>
+  <text x="780" y="183" text-anchor="middle" font-size="12" fill="#92400e">Same-Frame Merging Rejected</text>
+
+  <rect x="650" y="235" width="260" height="115" rx="10" fill="#fee2e2" stroke="#dc2626" stroke-width="2" filter="url(#shadow)"/>
+  <text x="780" y="264" text-anchor="middle" font-size="14" font-weight="700" fill="#7f1d1d">SecurityAlertEngine</text>
+  <text x="780" y="285" text-anchor="middle" font-size="12" fill="#991b1b">Restricted Zone &amp; Loitering</text>
+  <text x="780" y="303" text-anchor="middle" font-size="12" fill="#991b1b">ZoneInfo Restricted Hours</text>
+  <text x="780" y="321" text-anchor="middle" font-size="12" fill="#991b1b">Repeated Vehicle + Cooldown Dedup</text>
+  <text x="780" y="339" text-anchor="middle" font-size="11" fill="#991b1b">Flicker-safe last_seen_ts Tracking</text>
+
+  <!-- Stage 4: Persistence -->
+  <rect x="330" y="405" width="580" height="110" rx="12" fill="#dcfce7" stroke="#16a34a" stroke-width="2.5" filter="url(#shadow)"/>
+  <text x="620" y="436" text-anchor="middle" font-size="16" font-weight="700" fill="#14532d">FrameIndexer — Thread-Safe SQLite WAL + FTS5</text>
+  <text x="620" y="460" text-anchor="middle" font-size="13" fill="#166534">Tables: sessions · frames (+ thumbnail_b64) · frame_objects · events · alerts · frames_fts (FTS5)</text>
+  <text x="620" y="482" text-anchor="middle" font-size="12" fill="#166534">Protected by threading.RLock() &amp; atomic persist_session_batch() · MIN/MAX SQL aggregates</text>
+  <text x="620" y="501" text-anchor="middle" font-size="12" fill="#166534">Queries: FTS5 text, object, zone, event_type, time range, session, tokenized vehicle history</text>
+
+  <!-- Stage 5: Intelligence & UI -->
+  <rect x="975" y="135" width="265" height="145" rx="10" fill="#e0e7ff" stroke="#4f46e5" stroke-width="2" filter="url(#shadow)"/>
+  <text x="1107" y="165" text-anchor="middle" font-size="14" font-weight="700" fill="#312e81">DroneSecurityAgent</text>
+  <text x="1107" y="187" text-anchor="middle" font-size="12" fill="#3730a3">LangChain create_agent + 6 @tools</text>
+  <text x="1107" y="207" text-anchor="middle" font-size="12" fill="#3730a3">Isolated (conv_id, session_id) State</text>
+  <text x="1107" y="227" text-anchor="middle" font-size="12" fill="#3730a3">Multi-Day Local TZ Follow-ups</text>
+  <text x="1107" y="247" text-anchor="middle" font-size="12" fill="#3730a3">Deterministic &amp; Timeout Fallbacks</text>
+  <text x="1107" y="267" text-anchor="middle" font-size="11" fill="#4338ca">+ SessionSummarizer</text>
+
+  <rect x="975" y="340" width="265" height="175" rx="10" fill="#f1f5f9" stroke="#334155" stroke-width="2" filter="url(#shadow)"/>
+  <text x="1107" y="370" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">Operator Interfaces</text>
+  <text x="1107" y="395" text-anchor="middle" font-size="12" font-weight="600" fill="#1e293b">Streamlit Dashboard</text>
+  <text x="1107" y="413" text-anchor="middle" font-size="11" fill="#475569">Dynamic VLM selector, thumbnails,</text>
+  <text x="1107" y="428" text-anchor="middle" font-size="11" fill="#475569">alerts, FTS5 search, agent chat</text>
+  <text x="1107" y="454" text-anchor="middle" font-size="12" font-weight="600" fill="#1e293b">FastAPI REST Service</text>
+  <text x="1107" y="472" text-anchor="middle" font-size="11" fill="#475569">/upload-video (100MB), /process-video</text>
+  <text x="1107" y="487" text-anchor="middle" font-size="11" fill="#475569">(ROOT confined), /agent/ask (404 check)</text>
+  <text x="1107" y="505" text-anchor="middle" font-size="11" fill="#475569">CLI: drone-analyst</text>
+
+  <!-- Arrows -->
+  <line x1="260" y1="150" x2="330" y2="150" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="260" y1="170" x2="330" y2="285" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="260" y1="285" x2="330" y2="195" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="580" y1="145" x2="650" y2="145" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="580" y1="290" x2="650" y2="170" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="580" y1="190" x2="650" y2="270" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="780" y1="200" x2="780" y2="235" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="780" y1="350" x2="780" y2="405" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="455" y1="340" x2="455" y2="405" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="910" y1="450" x2="975" y2="235" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="910" y1="465" x2="975" y2="465" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="1107" y1="280" x2="1107" y2="340" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Footer Note -->
+  <rect x="40" y="555" width="1200" height="125" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="65" y="585" font-size="14" font-weight="700" fill="#0f172a">Verification &amp; Epistemic Boundaries</text>
+  <text x="65" y="610" font-size="12" fill="#334155">1. Offline CV: ColorShapeDetector supports synthetic demo scenes (patrol_demo.mp4); real aerial footage requires live VLM or optional UltralyticsDetector.</text>
+  <text x="65" y="632" font-size="12" fill="#334155">2. Grounding: Alerts are strictly deterministic; LLM/VLM failures never fabricate detections or alerts (explicit vlm_status and llm_error_fallback).</text>
+  <text x="65" y="654" font-size="12" fill="#334155">3. Identity Discipline: Confirmed visual tracks (confidence=1.0) are separated from probable matches (confidence &lt;= 0.90) with same-frame merging blocked.</text>
+</svg>

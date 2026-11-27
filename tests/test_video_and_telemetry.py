@@ -1,0 +1,212 @@
+"""Tests for OpenCV frame extraction, telemetry association, VLM failure handling, and uploads."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from drone_analyst.config import ROOT, SecurityRulesConfig
+from drone_analyst.dashboard.app import _resolve_dashboard_vlm
+from drone_analyst.indexer import FrameIndexer
+from drone_analyst.telemetry import associate_telemetry, simulate_telemetry_stream
+from drone_analyst.video_processor import (
+    DroneVideoProcessor,
+    VideoProcessingError,
+    default_simulated_scenario,
+    save_uploaded_video_safely,
+)
+from drone_analyst.vlm import GeminiVLMClient, UnavailableVLMClient, VLMResult, build_vlm_client
+
+
+class _FailingVLM:
+    def describe_frame(self, frame: np.ndarray, context: str = "") -> VLMResult:
+        return VLMResult(status="unavailable", error="Simulated 503 API outage", provider="mock")
+
+
+class _SuccessVLM:
+    def describe_frame(self, frame: np.ndarray, context: str = "") -> VLMResult:
+        return VLMResult(
+            status="ok",
+            description="Forklift and red sedan observed near warehouse lane.",
+            objects=[
+                {"class_name": "forklift", "descriptor": "yellow forklift", "confidence": 0.94},
+                {"class_name": "car", "descriptor": "red sedan", "confidence": 0.88},
+            ],
+            provider="mock",
+            model="mock-vlm",
+        )
+
+
+def test_opencv_frame_extraction_and_timestamp_handling(tmp_path: Path):
+    db_path = tmp_path / "test.db"
+    indexer = FrameIndexer(db_path)
+    try:
+        proc = DroneVideoProcessor(indexer=indexer, vlm_client=_FailingVLM())
+        base_ts = 1_764_201_600.0
+        report = proc.process_video(
+            video_path=ROOT / "datasets" / "demo" / "patrol_demo.mp4",
+            session_id="vid-demo-1",
+            base_timestamp=base_ts,
+            sample_every_n_frames=10,
+            max_frames=12,
+            enable_vlm=True,
+        )
+        assert report.frames_processed == 12
+        assert report.vlm_ok_frames == 0
+        assert report.vlm_unavailable_frames == 12
+
+        frames = indexer.search_frames(session_id="vid-demo-1")
+        assert len(frames) == 12
+        assert all(frames[i].timestamp < frames[i + 1].timestamp for i in range(len(frames) - 1))
+        assert all(f.vlm_status == "unavailable" for f in frames)
+        assert all("Simulated 503 API outage" in (f.vlm_error or "") for f in frames)
+        assert all("[CV-only | VLM unavailable]" in f.description for f in frames)
+
+        # Ensure object_observed events are preserved alongside spatial transitions
+        obs_events = indexer.search_events(event_type="object_observed", session_id="vid-demo-1")
+        assert len(obs_events) >= 12
+    finally:
+        indexer.close()
+
+
+def test_vlm_ok_merges_non_overlapping_objects(tmp_path: Path):
+    indexer = FrameIndexer(tmp_path / "vlm_ok.db")
+    try:
+        proc = DroneVideoProcessor(indexer=indexer, vlm_client=_SuccessVLM())
+        report = proc.process_video(
+            video_path=ROOT / "datasets" / "demo" / "patrol_demo.mp4",
+            session_id="vid-vlm-ok",
+            sample_every_n_frames=20,
+            max_frames=3,
+            enable_vlm=True,
+        )
+        assert report.vlm_ok_frames == 3
+        frames = indexer.search_frames(session_id="vid-vlm-ok")
+        assert all(f.vlm_status == "ok" for f in frames)
+        assert all("Forklift and red sedan" in f.description for f in frames)
+        assert any(o.class_name == "car" for o in frames[0].detected_objects)
+    finally:
+        indexer.close()
+
+
+def test_telemetry_simulation_and_closest_association():
+    cfg = SecurityRulesConfig(max_association_delta_seconds=2.0)
+    stream = simulate_telemetry_stream(
+        start_timestamp=1000.0, duration_seconds=10.0, sample_interval_seconds=2.0, config=cfg
+    )
+    assert len(stream) >= 5
+
+    # Out-of-order copy still finds closest record
+    reversed_stream = list(reversed(stream))
+    match, delta = associate_telemetry(1003.8, reversed_stream, max_delta_seconds=2.0)
+    assert match is not None
+    assert match.timestamp == 1004.0
+    assert delta == pytest.approx(0.2, abs=1e-4)
+
+    stale_match, stale_delta = associate_telemetry(1050.0, stream, max_delta_seconds=2.0)
+    assert stale_match is None
+    assert stale_delta == pytest.approx(40.0, abs=1e-4)
+
+    empty_match, empty_delta = associate_telemetry(1000.0, [], max_delta_seconds=2.0)
+    assert empty_match is None
+    assert empty_delta is None
+
+
+def test_invalid_inputs_upload_limits_and_offline_vlm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    vlm = build_vlm_client("gemini")
+    res = vlm.describe_frame(np.zeros((64, 64, 3), dtype=np.uint8))
+    assert res.status == "unavailable"
+    assert res.description is None
+
+    with pytest.raises(VideoProcessingError):
+        save_uploaded_video_safely("bad.exe", b"123")
+    with pytest.raises(VideoProcessingError):
+        save_uploaded_video_safely("empty.mp4", b"")
+    with pytest.raises(VideoProcessingError):
+        save_uploaded_video_safely("huge.mp4", b"x" * 200, max_bytes=100)
+
+    saved = save_uploaded_video_safely("ok.mp4", b"1234", max_bytes=100)
+    assert saved.exists()
+    saved.unlink()
+
+    indexer = FrameIndexer(tmp_path / "err.db")
+    try:
+        proc = DroneVideoProcessor(indexer=indexer)
+        with pytest.raises(VideoProcessingError):
+            proc.process_video(tmp_path / "nonexistent.mp4")
+
+        corrupt = tmp_path / "corrupt.mp4"
+        corrupt.write_bytes(b"not a valid video stream")
+        with pytest.raises(VideoProcessingError):
+            proc.process_video(corrupt)
+
+        with pytest.raises(VideoProcessingError):
+            proc.process_simulated_frames([])
+    finally:
+        indexer.close()
+
+
+def test_simulated_frame_processing(tmp_path: Path):
+    indexer = FrameIndexer(tmp_path / "sim.db")
+    try:
+        proc = DroneVideoProcessor(indexer=indexer)
+        report = proc.process_simulated_frames(default_simulated_scenario(), session_id="sim-patrol-1")
+        assert report.frames_processed == 6
+        assert report.alerts_count >= 3
+        frames = indexer.search_frames(session_id="sim-patrol-1")
+        assert len(frames) == 6
+        assert all(f.vlm_status == "simulated" for f in frames)
+        assert all(f.telemetry is not None for f in frames)
+        assert all(f.thumbnail_b64 is None for f in frames)
+    finally:
+        indexer.close()
+
+
+def test_demo_video_uses_stationary_hover_telemetry_and_stores_thumbnails(tmp_path: Path):
+    indexer = FrameIndexer(tmp_path / "hover.db")
+    try:
+        proc = DroneVideoProcessor(indexer=indexer)
+        report = proc.process_video(
+            video_path=ROOT / "datasets" / "demo" / "patrol_demo.mp4",
+            session_id="vid-hover",
+            sample_every_n_frames=10,
+            max_frames=10,
+            enable_vlm=False,
+        )
+        assert report.frames_processed == 10
+        frames = indexer.search_frames(session_id="vid-hover")
+        # Telemetry must stay at stationary hover_monitoring rather than drifting across perimeter_north
+        assert all(f.telemetry is not None and f.telemetry.zone == "hover_monitoring" for f in frames)
+        assert all(f.telemetry is not None and f.telemetry.flight_status == "HOVER_INSPECT" for f in frames)
+        assert not any(f.zone == "perimeter_north" for f in frames)
+        assert all(f.thumbnail_b64 for f in frames)
+    finally:
+        indexer.close()
+
+
+def test_dashboard_vlm_resolution_respects_provider_and_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLM_PROVIDER", "none")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    client_off, ready_off, msg_off = _resolve_dashboard_vlm(False, "gemini")
+    assert isinstance(client_off, UnavailableVLMClient)
+    assert ready_off is False
+    assert "disabled" in msg_off.lower()
+
+    client_nokey, ready_nokey, msg_nokey = _resolve_dashboard_vlm(True, "gemini")
+    assert isinstance(client_nokey, UnavailableVLMClient)
+    assert ready_nokey is False
+    assert "not set" in msg_nokey.lower()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-value")
+    client_on, ready_on, msg_on = _resolve_dashboard_vlm(True, "gemini")
+    assert isinstance(client_on, GeminiVLMClient)
+    assert ready_on is True
+    assert "ready" in msg_on.lower()

@@ -1,0 +1,85 @@
+# Deterministic Security Alert Rules, Spatial Zones & Patrol Simulation Configuration
+
+restricted_zones:
+  - restricted_zone
+  - main_gate_restricted
+  - perimeter_north
+
+loitering:
+  threshold_seconds: 2.0
+  classes:
+    - person
+
+restricted_hours:
+  enabled: true
+  timezone: UTC
+  start_hour: 22   # 22:00 (10 PM)
+  end_hour: 6      # 06:00 (6 AM)
+  classes:
+    - person
+    - car
+    - truck
+    - forklift
+    - vehicle
+
+repeated_vehicle:
+  enabled: true
+  min_observations: 2
+  reentry_gap_seconds: 15.0
+  vehicle_classes:
+    - car
+    - truck
+    - van
+    - forklift
+    - vehicle
+
+spatial_zones:
+  - name: restricted_zone
+    points:
+      - [360, 80]
+      - [610, 80]
+      - [610, 330]
+      - [360, 330]
+    classes: [person]
+    dwell_seconds: 2.0
+
+perimeter_lines:
+  - name: safety_line
+    start: [315, 40]
+    end: [315, 340]
+    classes: [person, forklift, truck, car]
+
+near_miss:
+  enabled: true
+  distance_px: 80.0
+
+line_cross:
+  enabled: true
+
+alert_cooldown_seconds: 30.0
+
+telemetry_defaults:
+  drone_id: flyt-drone-01
+  default_altitude_m: 35.0
+  max_association_delta_seconds: 5.0
+  waypoints:
+    - zone: main_gate
+      lat: 18.5204
+      lon: 73.8567
+      altitude_m: 30.0
+      flight_status: PATROL
+    - zone: perimeter_north
+      lat: 18.5212
+      lon: 73.8574
+      altitude_m: 38.0
+      flight_status: PATROL
+    - zone: restricted_zone
+      lat: 18.5218
+      lon: 73.8581
+      altitude_m: 32.0
+      flight_status: HOVER_INSPECT
+    - zone: loading_bay
+      lat: 18.5209
+      lon: 73.8588
+      altitude_m: 28.0
+      flight_status: TRANSIT

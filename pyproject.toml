@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flytbase-drone-security-analyst"
+version = "0.2.0"
+description = "Independent Drone Security Analyst Agent with OpenCV, SQLite FTS5, and LangChain"
+readme = "README.md"
+requires-python = ">=3.12,<3.15"
+license = {text = "MIT"}
+dependencies = [
+  "fastapi>=0.140",
+  "uvicorn[standard]>=0.35",
+  "pydantic>=2.12",
+  "PyYAML>=6.0,<7",
+  "numpy>=2.0,<3",
+  "opencv-python-headless>=4.10,<5",
+  "psutil>=6.1,<8",
+  "python-dotenv>=1.0",
+  "python-multipart>=0.0.20",
+  "Pillow>=10.0",
+  "pandas>=2.1",
+  "streamlit>=1.40",
+  "langchain>=1.0",
+  "langchain-core>=1.0",
+  "langchain-openai>=1.0",
+  "langchain-google-genai>=4.0",
+  "google-genai>=1.0",
+  "openai>=1.50",
+]
+
+[project.optional-dependencies]
+cv = [
+  "ultralytics>=8.4,<8.5",
+]
+dev = [
+  "pytest>=8.3,<10",
+  "httpx>=0.28,<0.29",
+  "ruff>=0.12,<1",
+]
+
+[project.scripts]
+drone-analyst = "drone_analyst.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
