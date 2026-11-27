@@ -234,3 +234,18 @@ def test_genuine_repeated_entries_by_different_vehicles_not_suppressed():
 
     assert len([a for a in al_a if a.rule_name == "repeated_vehicle_entry"]) == 1
     assert len([a for a in al_b if a.rule_name == "repeated_vehicle_entry"]) == 1
+
+
+def test_entity_memory_observations_increment_across_explicit_track_id():
+    linker = CrossFrameEntityLinker()
+    for i in range(3):
+        objs = linker.link_semantic_objects(
+            [{"class_name": "person", "descriptor": "worker", "track_id": 10}],
+            timestamp=100.0 + i,
+            zone="restricted_zone",
+            frame_id=f"f{i}",
+        )
+        assert objs[0].match_type == "confirmed_track"
+    eid = objs[0].probable_match_id
+    assert eid is not None
+    assert linker._entities[eid].observations == 3

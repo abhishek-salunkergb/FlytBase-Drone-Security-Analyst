@@ -6,11 +6,13 @@ import concurrent.futures
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
+import drone_analyst.api as api_module
 from drone_analyst.agent import DroneSecurityAgent
 from drone_analyst.api import create_app
 from drone_analyst.config import ROOT
@@ -216,6 +218,18 @@ def test_fastapi_concurrency_and_path_traversal_protection(tmp_path: Path):
         # Nonexistent explicit session_id -> 404
         assert client.post("/api/v1/agent/ask", json={"question": "Hello", "session_id": "missing-999"}).status_code == 404
         assert client.get("/api/v1/sessions/missing-999/summary").status_code == 404
+
+
+def test_fastapi_upload_oversize_returns_413(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(api_module, "MAX_UPLOAD_BYTES", 512)
+    app = create_app(db_path=tmp_path / "oversize.db")
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/upload-video",
+            files={"file": ("too_big.mp4", b"x" * 1024, "video/mp4")},
+        )
+        assert resp.status_code == 413
+        assert "limit" in resp.json()["detail"].lower()
 
 
 def test_agent_multiday_timezone_and_followup_time_window(tmp_path: Path):

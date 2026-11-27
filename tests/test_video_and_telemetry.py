@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +19,14 @@ from drone_analyst.video_processor import (
     default_simulated_scenario,
     save_uploaded_video_safely,
 )
-from drone_analyst.vlm import GeminiVLMClient, UnavailableVLMClient, VLMResult, build_vlm_client
+from drone_analyst.vlm import (
+    GeminiVLMClient,
+    OpenAIVLMClient,
+    UnavailableVLMClient,
+    VLMResult,
+    _parse_vlm_json,
+    build_vlm_client,
+)
 
 
 class _FailingVLM:
@@ -210,3 +219,72 @@ def test_dashboard_vlm_resolution_respects_provider_and_env(monkeypatch: pytest.
     assert isinstance(client_on, GeminiVLMClient)
     assert ready_on is True
     assert "ready" in msg_on.lower()
+
+
+def test_parse_vlm_json_handles_fenced_and_malformed_outputs():
+    fenced = '```json\n{"description": "White van parked near dock.", "objects": [{"class_name": "van", "descriptor": "white van", "confidence": 0.91}]}\n```'
+    desc, objs = _parse_vlm_json(fenced)
+    assert desc == "White van parked near dock."
+    assert len(objs) == 1
+    assert objs[0]["class_name"] == "van"
+
+    desc_bad_objs, bad_objs = _parse_vlm_json('{"description": "Clear lot.", "objects": "none"}')
+    assert desc_bad_objs == "Clear lot."
+    assert bad_objs == []
+
+    desc_plain, plain_objs = _parse_vlm_json("Person walking near main gate.")
+    assert desc_plain == "Person walking near main gate."
+    assert plain_objs == []
+
+
+def test_openai_vlm_client_mocked_response_and_failure(monkeypatch: pytest.MonkeyPatch):
+    captured_kwargs: dict[str, object] = {}
+
+    class _FakeMessage:
+        content = '```json\n{"description": "Blue pickup truck at gate.", "objects": [{"class_name": "truck", "descriptor": "blue pickup truck", "confidence": 0.93}]}\n```'
+
+    class _FakeChoice:
+        message = _FakeMessage()
+
+    class _FakeResponse:
+        choices = [_FakeChoice()]
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return _FakeResponse()
+
+    class _FakeChat:
+        completions = _FakeCompletions()
+
+    class _FakeOpenAI:
+        def __init__(self, api_key: str, base_url=None, timeout: float = 20.0):
+            captured_kwargs["api_key"] = api_key
+            captured_kwargs["timeout"] = timeout
+            self.chat = _FakeChat()
+
+    fake_mod = types.ModuleType("openai")
+    fake_mod.OpenAI = _FakeOpenAI  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openai", fake_mod)
+
+    client = OpenAIVLMClient(api_key="mock-key", model="gpt-4o-mini", timeout_seconds=15.0)
+    frame = np.zeros((48, 64, 3), dtype=np.uint8)
+    ok_res = client.describe_frame(frame, context="zone=main_gate")
+    assert ok_res.status == "ok"
+    assert ok_res.description == "Blue pickup truck at gate."
+    assert ok_res.objects[0]["class_name"] == "truck"
+    assert captured_kwargs["timeout"] == 15.0
+    assert captured_kwargs["model"] == "gpt-4o-mini"
+
+    class _ErrorOpenAI:
+        def __init__(self, **kwargs):
+            raise RuntimeError("Simulated 429 rate limit")
+
+    fake_err_mod = types.ModuleType("openai")
+    fake_err_mod.OpenAI = _ErrorOpenAI  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openai", fake_err_mod)
+
+    err_res = client.describe_frame(frame)
+    assert err_res.status == "unavailable"
+    assert err_res.description is None
+    assert "429 rate limit" in (err_res.error or "")

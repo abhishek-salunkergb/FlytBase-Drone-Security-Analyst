@@ -188,17 +188,26 @@ class CrossFrameEntityLinker:
 
             if explicit_tid is not None:
                 tid = int(explicit_tid)
-                eid = self._track_to_entity.get(tid) or self._new_entity_id(cls_name)
-                self._track_to_entity[tid] = eid
-                self._entities[eid] = _EntityMemory(
-                    probable_match_id=eid,
-                    class_name=cls_name,
-                    canonical_descriptor=canonical,
-                    last_timestamp=timestamp,
-                    last_zone=zone,
-                    last_track_id=tid,
-                    last_frame_key=frame_key,
-                )
+                if tid in self._track_to_entity and self._track_to_entity[tid] in self._entities:
+                    eid = self._track_to_entity[tid]
+                    mem = self._entities[eid]
+                    mem.last_timestamp = timestamp
+                    mem.last_zone = zone
+                    mem.last_track_id = tid
+                    mem.last_frame_key = frame_key
+                    mem.observations += 1
+                else:
+                    eid = self._new_entity_id(cls_name)
+                    self._track_to_entity[tid] = eid
+                    self._entities[eid] = _EntityMemory(
+                        probable_match_id=eid,
+                        class_name=cls_name,
+                        canonical_descriptor=canonical,
+                        last_timestamp=timestamp,
+                        last_zone=zone,
+                        last_track_id=tid,
+                        last_frame_key=frame_key,
+                    )
                 results.append(
                     DetectedObject(
                         track_id=tid,
