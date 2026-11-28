@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -45,21 +46,43 @@ def _encode_jpeg_bytes(frame: np.ndarray) -> bytes:
     return encoded.tobytes()
 
 
+def _extract_vlm_payload(payload: Any, fallback_text: str) -> tuple[str, list[dict[str, Any]]] | None:
+    if not isinstance(payload, dict):
+        return None
+    desc = str(payload.get("description", "")).strip() or fallback_text
+    objs = payload.get("objects", [])
+    valid_objs = [o for o in objs if isinstance(o, dict)] if isinstance(objs, list) else []
+    return desc, valid_objs
+
+
 def _parse_vlm_json(text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Parse plain JSON, fenced JSON (including after prose), or inline JSON objects."""
     cleaned = text.strip()
-    if cleaned.startswith("```"):
-        lines = [line for line in cleaned.splitlines() if not line.strip().startswith("```")]
-        cleaned = "\n".join(lines).strip()
-    try:
-        payload = json.loads(cleaned)
-        if isinstance(payload, dict):
-            desc = str(payload.get("description", "")).strip() or cleaned
-            objs = payload.get("objects", [])
-            if isinstance(objs, list):
-                return desc, [o for o in objs if isinstance(o, dict)]
-            return desc, []
-    except json.JSONDecodeError:
-        pass
+    candidates: list[str] = [cleaned]
+    fence_match = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    if fence_match:
+        candidates.insert(0, fence_match.group(1).strip())
+
+    for candidate in candidates:
+        try:
+            parsed = _extract_vlm_payload(json.loads(candidate), cleaned)
+            if parsed is not None:
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(cleaned):
+        if ch != "{":
+            continue
+        try:
+            payload, _ = decoder.raw_decode(cleaned, idx)
+            parsed = _extract_vlm_payload(payload, cleaned)
+            if parsed is not None:
+                return parsed
+        except json.JSONDecodeError:
+            continue
+
     return cleaned, []
 
 

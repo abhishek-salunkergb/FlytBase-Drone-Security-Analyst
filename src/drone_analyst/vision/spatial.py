@@ -174,6 +174,19 @@ class SpatialMonitor:
         self._prune_inactive(active_ids)
         return events
 
+    def active_zones(self, tracks: list[TrackedObject]) -> list[str]:
+        """Return configured zone names currently occupied by at least one tracked object."""
+        occupied: list[str] = []
+        for zone in self.zones:
+            for track in tracks:
+                cls = track.detection.class_name
+                if zone.classes and cls not in zone.classes:
+                    continue
+                if self._inside_zone.get((track.track_id, zone.name), False):
+                    occupied.append(zone.name)
+                    break
+        return occupied
+
     def _check_near_misses(
         self, tracks: list[TrackedObject], timestamp: float
     ) -> list[SpatialTransition]:

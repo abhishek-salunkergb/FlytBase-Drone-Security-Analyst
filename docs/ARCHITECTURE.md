@@ -6,15 +6,15 @@ All application modules are original implementations created specifically for th
 
 - **`vision/detector.py`**: `VisualDetection`, `ObjectDetector` ABC, `ColorShapeDetector` (OpenCV HSV + contour fill-ratio detector), and lazy-loaded optional `UltralyticsDetector`.
 - **`vision/tracker.py`**: `compute_iou`, `TrackedObject`, `MultiObjectTracker` ABC, and `IoUCentroidTracker` (weighted IoU + centroid distance greedy matching with trajectory history and missed-frame expiry).
-- **`vision/spatial.py`**: `point_in_polygon` (ray casting), `signed_line_side`, `ZoneDefinition`, `PerimeterLine`, `SpatialTransition`, and timestamp-driven `SpatialMonitor`.
-- **`video_processor.py`**: `DroneVideoProcessor` (OpenCV video pipeline + simulated patrol ingestion) and `save_uploaded_video_safely` (extension, empty, and 100 MB size validation).
+- **`vision/spatial.py`**: `point_in_polygon` (ray casting), `signed_line_side`, `ZoneDefinition`, `PerimeterLine`, `SpatialTransition`, and timestamp-driven `SpatialMonitor` (with `active_zones()` for continuous occupied-zone tracking).
+- **`video_processor.py`**: `DroneVideoProcessor` (OpenCV video pipeline + simulated patrol ingestion, preserving continuous occupied `frame.zone` membership without fabricating zones) and `save_uploaded_video_safely` (extension, empty, and 100 MB size validation).
 - **`telemetry.py`**: Waypoint patrol simulation (`simulate_telemetry_stream`) and `bisect_left` nearest-timestamp association (`associate_telemetry`).
-- **`vlm.py`**: `GeminiVLMClient` and `OpenAIVLMClient` (20s timeouts, JSON parsing) + `UnavailableVLMClient` fallback.
+- **`vlm.py`**: `GeminiVLMClient` and `OpenAIVLMClient` (20s timeouts, plain/prose-fenced/inline JSON parsing) + `UnavailableVLMClient` fallback.
 - **`tracking_service.py`**: `CrossFrameEntityLinker` separating `confirmed_track` vs. `probable_match` while enforcing same-frame rejection (`mem.last_frame_key == frame_key` or `gap <= 0`).
-- **`alert_engine.py`**: `SecurityAlertEngine` and `ZoneInfo`-aware `is_restricted_hour`.
-- **`indexer.py`**: Thread-safe (`threading.RLock()`) SQLite WAL + FTS5 persistence (`persist_session_batch`, tokenized `get_vehicle_history`, full-session `MIN`/`MAX` stats).
+- **`alert_engine.py`**: `SecurityAlertEngine` and `ZoneInfo`-aware `is_restricted_hour`, unifying `SpatialMonitor` `dwell`/`zone_exit` state with frame-level loitering tracking to prevent duplicate alerts per incident.
+- **`indexer.py`**: Thread-safe (`threading.RLock()`) SQLite WAL + FTS5 persistence (`persist_session_batch`, tokenized `get_vehicle_history`, SQL-level `time_windows`/`start_ts`/`end_ts` filtering before `LIMIT`/`OFFSET`, and full-session `MIN`/`MAX` stats).
 - **`summarizer.py`**: `build_session_summary` anchored to SQLite aggregates and alerts.
-- **`agent.py`**: `DroneSecurityAgent` using `langchain.agents.create_agent`, 6 `@tool` wrappers, `(conversation_id, session_id)`-isolated `ConversationContext`, and timeout/error fallback (`llm_error_fallback`).
+- **`agent.py`**: `DroneSecurityAgent` using `langchain.agents.create_agent`, 6 session-pinned `@tool` wrappers (rejecting conflicting `session_id` arguments), normalized string/block-list `AIMessage` parsing, actual tool `raw_records_count`, `(conversation_id, session_id)`-isolated `ConversationContext`, and structured person/vehicle/time-window (`between`/`from ... to`) fallback routing (`llm_error_fallback`).
 - **`api.py` & `dashboard/app.py` & `cli.py`**: FastAPI service (with `ROOT` path confinement on `/api/v1/process-video`, streaming multipart `/api/v1/upload-video` with 100 MB limit, and 404 session validation on `/agent/ask` & `/summary`), Streamlit UI (with dynamic VLM provider selection, live readiness status, frame thumbnail previews, and `finally` temp cleanup), and `drone-analyst` CLI.
 
 ---

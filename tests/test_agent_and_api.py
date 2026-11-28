@@ -260,3 +260,220 @@ def test_agent_multiday_timezone_and_followup_time_window(tmp_path: Path):
         assert "white van" not in r2.answer.lower()
     finally:
         indexer.close()
+
+
+def test_agent_tools_pin_session_rejecting_conflicting_llm_session_id(tmp_path: Path):
+    class _ConflictingSessionChatModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "mock-conflicting-session"
+
+        def bind_tools(self, tools: Any, **kwargs: Any) -> _ConflictingSessionChatModel:
+            return self
+
+        def _generate(self, messages: list[BaseMessage], **kwargs: Any) -> ChatResult:
+            last = messages[-1]
+            if last.type == "tool":
+                return ChatResult(
+                    generations=[ChatGeneration(message=AIMessage(content=f"Tool reply: {last.content}"))]
+                )
+            return ChatResult(
+                generations=[
+                    ChatGeneration(
+                        message=AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "name": "get_alerts",
+                                    "args": {"session_id": "s-secret"},
+                                    "id": "call_bad_sid",
+                                    "type": "tool_call",
+                                }
+                            ],
+                        )
+                    )
+                ]
+            )
+
+    indexer = FrameIndexer(tmp_path / "pin.db")
+    try:
+        proc = DroneVideoProcessor(indexer=indexer)
+        proc.process_simulated_frames(
+            [SimulatedFrameInput(1_764_201_610.0, "Empty main_gate scan.", "main_gate")],
+            session_id="s-pinned",
+        )
+        proc.process_simulated_frames(
+            [
+                SimulatedFrameInput(
+                    1_764_201_620.0,
+                    "Confidential intruder in restricted_zone.",
+                    "restricted_zone",
+                    [{"class_name": "person", "descriptor": "secret person"}],
+                )
+            ],
+            session_id="s-secret",
+        )
+        agent = DroneSecurityAgent(
+            indexer=indexer,
+            session_id="s-pinned",
+            chat_model=_ConflictingSessionChatModel(),
+        )
+        resp = agent.ask("Show alerts for s-secret", session_id="s-pinned")
+        assert resp.mode == "langchain_llm"
+        assert "session isolation error" in resp.answer.lower()
+        assert "confidential" not in resp.answer.lower()
+        assert "secret person" not in resp.answer.lower()
+        assert resp.raw_records_count == 0
+    finally:
+        indexer.close()
+
+
+def test_langchain_content_blocks_and_actual_record_count(tmp_path: Path):
+    class _BlockListChatModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "mock-block-list"
+
+        def bind_tools(self, tools: Any, **kwargs: Any) -> _BlockListChatModel:
+            return self
+
+        def _generate(self, messages: list[BaseMessage], **kwargs: Any) -> ChatResult:
+            last = messages[-1]
+            if last.type == "tool":
+                return ChatResult(
+                    generations=[
+                        ChatGeneration(
+                            message=AIMessage(
+                                content=[
+                                    {"type": "text", "text": "Observed two blue trucks."},
+                                    {"type": "text", "text": "Grounded from SQLite tool output."},
+                                ]
+                            )
+                        )
+                    ]
+                )
+            return ChatResult(
+                generations=[
+                    ChatGeneration(
+                        message=AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "name": "get_vehicle_history",
+                                    "args": {"vehicle_query": "blue truck"},
+                                    "id": "call_blocks_1",
+                                    "type": "tool_call",
+                                }
+                            ],
+                        )
+                    )
+                ]
+            )
+
+    indexer = FrameIndexer(tmp_path / "blocks.db")
+    try:
+        proc = DroneVideoProcessor(indexer=indexer)
+        proc.process_simulated_frames(default_simulated_scenario(), session_id="s-blocks")
+        agent = DroneSecurityAgent(indexer=indexer, session_id="s-blocks", chat_model=_BlockListChatModel())
+        resp = agent.ask("Check blue truck history.", session_id="s-blocks")
+        assert resp.mode == "langchain_llm"
+        assert resp.answer == "Observed two blue trucks.\nGrounded from SQLite tool output."
+        assert resp.raw_records_count == 2
+        assert resp.tools_called == ["get_vehicle_history"]
+    finally:
+        indexer.close()
+
+
+def test_deterministic_agent_routing_people_intruders_plurals_gate_and_from_to(tmp_path: Path):
+    indexer = FrameIndexer(tmp_path / "routing.db")
+    try:
+        proc = DroneVideoProcessor(indexer=indexer)
+        base_ts = 1_764_201_600.0  # 2025-11-27T00:00:00Z
+        proc.process_simulated_frames(default_simulated_scenario(base_ts), session_id="s-pos")
+        proc.process_simulated_frames(
+            [
+                SimulatedFrameInput(
+                    base_ts + 20.0,
+                    "White delivery van parked at loading_bay.",
+                    "loading_bay",
+                    [{"class_name": "van", "descriptor": "white delivery van"}],
+                )
+            ],
+            session_id="s-neg",
+        )
+        agent = DroneSecurityAgent(indexer=indexer, chat_model=None, timezone="UTC")
+
+        # Positive natural person / intruder / plural truck / gate / "from X to Y" queries
+        p_resp = agent.ask("Were any people detected?", session_id="s-pos", conversation_id="r1")
+        assert "search_frames" in p_resp.tools_called
+        assert "person" in p_resp.answer.lower()
+        assert "restricted_zone" in p_resp.answer.lower()
+
+        i_resp = agent.ask("Were there any intruders?", session_id="s-pos", conversation_id="r2")
+        assert "person" in i_resp.answer.lower()
+        assert "restricted_zone" in i_resp.answer.lower()
+
+        t_resp = agent.ask("Show all trucks.", session_id="s-pos", conversation_id="r3")
+        assert "get_vehicle_history" in t_resp.tools_called
+        assert "blue pickup truck" in t_resp.answer.lower()
+        assert "white delivery van" not in t_resp.answer.lower()
+
+        g_resp = agent.ask("What happened near the gate?", session_id="s-pos", conversation_id="r4")
+        assert "main_gate" in g_resp.answer.lower()
+        assert "loading_bay" not in g_resp.answer.lower()
+
+        ft_resp = agent.ask("Show all events from 12:00 AM to 2:00 AM.", session_id="s-pos", conversation_id="r5")
+        assert "search_events" in ft_resp.tools_called
+        assert "observed events" in ft_resp.answer.lower()
+
+        # Negative cases on session without people/trucks
+        p_neg = agent.ask("Were any people detected?", session_id="s-neg", conversation_id="n1")
+        assert "unknown / not observed" in p_neg.answer.lower()
+        assert p_neg.raw_records_count == 0
+
+        i_neg = agent.ask("Were there any intruders?", session_id="s-neg", conversation_id="n2")
+        assert "unknown / not observed" in i_neg.answer.lower()
+        assert i_neg.raw_records_count == 0
+
+        t_neg = agent.ask("Show all trucks.", session_id="s-neg", conversation_id="n3")
+        assert "unknown / not observed" in t_neg.answer.lower()
+        assert t_neg.raw_records_count == 0
+    finally:
+        indexer.close()
+
+
+def test_agent_multiday_over_50_frames_does_not_truncate_later_day(tmp_path: Path):
+    indexer = FrameIndexer(tmp_path / "agent_50.db")
+    try:
+        proc = DroneVideoProcessor(indexer=indexer)
+        d1_day = 1_764_241_200.0    # 2025-11-27T11:00:00Z (outside midnight-2AM)
+        d2_night = 1_764_290_700.0  # 2025-11-28T00:45:00Z (inside midnight-2AM)
+
+        frames = [
+            SimulatedFrameInput(
+                d1_day + i * 30.0,
+                f"Daytime white van patrol {i} at loading_bay.",
+                "loading_bay",
+                [{"class_name": "van", "descriptor": "white van"}],
+            )
+            for i in range(60)
+        ]
+        frames.append(
+            SimulatedFrameInput(
+                d2_night,
+                "Red car entered restricted_zone at 00:45 UTC.",
+                "restricted_zone",
+                [{"class_name": "car", "descriptor": "red car"}],
+            )
+        )
+        proc.process_simulated_frames(frames, session_id="s-m60")
+
+        agent = DroneSecurityAgent(indexer=indexer, session_id="s-m60", chat_model=None, timezone="UTC")
+        v_resp = agent.ask("What vehicles were observed between midnight and 2 AM?", session_id="s-m60")
+        assert "red car" in v_resp.answer.lower()
+        assert "white van" not in v_resp.answer.lower()
+
+        a_resp = agent.ask("Show alerts between midnight and 2 AM.", session_id="s-m60")
+        assert "2025-11-28" in a_resp.answer
+    finally:
+        indexer.close()

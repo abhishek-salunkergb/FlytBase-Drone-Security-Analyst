@@ -26,6 +26,28 @@ def _sanitize_fts_query(raw: str) -> str:
     return " AND ".join(f'"{tok}"*' for tok in tokens)
 
 
+def _append_time_filters(
+    clauses: list[str],
+    params: list[Any],
+    ts_col: str,
+    start_ts: float | None = None,
+    end_ts: float | None = None,
+    time_windows: list[tuple[float, float]] | None = None,
+) -> None:
+    """Append parameterized SQL timestamp and multi-window predicates before LIMIT."""
+    if start_ts is not None:
+        clauses.append(f"{ts_col} >= ?")
+        params.append(start_ts)
+    if end_ts is not None:
+        clauses.append(f"{ts_col} <= ?")
+        params.append(end_ts)
+    if time_windows:
+        win_clauses = [f"({ts_col} >= ? AND {ts_col} <= ?)" for _ in time_windows]
+        clauses.append("(" + " OR ".join(win_clauses) + ")")
+        for w_start, w_end in time_windows:
+            params.extend([w_start, w_end])
+
+
 class FrameIndexer:
     """Thread-safe SQLite + FTS5 persistence and query engine."""
 
@@ -392,6 +414,8 @@ class FrameIndexer:
         event_type: str | None = None,
         session_id: str | None = None,
         limit: int = 50,
+        offset: int = 0,
+        time_windows: list[tuple[float, float]] | None = None,
     ) -> list[FrameRecord]:
         """Search indexed frames using FTS5 text matching plus relational filters."""
         clauses: list[str] = []
@@ -410,12 +434,14 @@ class FrameIndexer:
         if zone:
             clauses.append("LOWER(frames.zone) LIKE ?")
             params.append(f"%{zone.lower()}%")
-        if start_ts is not None:
-            clauses.append("frames.timestamp >= ?")
-            params.append(start_ts)
-        if end_ts is not None:
-            clauses.append("frames.timestamp <= ?")
-            params.append(end_ts)
+        _append_time_filters(
+            clauses,
+            params,
+            "frames.timestamp",
+            start_ts=start_ts,
+            end_ts=end_ts,
+            time_windows=time_windows,
+        )
         if obj:
             clauses.append(
                 """EXISTS (
@@ -443,9 +469,9 @@ class FrameIndexer:
             {join_sql}
             {where_sql}
             ORDER BY frames.timestamp ASC
-            LIMIT ?
+            LIMIT ? OFFSET ?
         """
-        params.append(max(1, min(limit, 5000)))
+        params.extend([max(1, min(limit, 5000)), max(0, offset)])
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
             return [self._row_to_frame(r) for r in rows]
@@ -459,6 +485,8 @@ class FrameIndexer:
         session_id: str | None = None,
         object_query: str | None = None,
         limit: int = 100,
+        offset: int = 0,
+        time_windows: list[tuple[float, float]] | None = None,
     ) -> list[SecurityEvent]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -471,20 +499,22 @@ class FrameIndexer:
         if zone:
             clauses.append("LOWER(zone) LIKE ?")
             params.append(f"%{zone.lower()}%")
-        if start_ts is not None:
-            clauses.append("timestamp >= ?")
-            params.append(start_ts)
-        if end_ts is not None:
-            clauses.append("timestamp <= ?")
-            params.append(end_ts)
+        _append_time_filters(
+            clauses,
+            params,
+            "timestamp",
+            start_ts=start_ts,
+            end_ts=end_ts,
+            time_windows=time_windows,
+        )
         if object_query:
             clauses.append("(LOWER(COALESCE(class_name, '')) LIKE ? OR LOWER(message) LIKE ?)")
             like_q = f"%{object_query.lower()}%"
             params.extend([like_q, like_q])
 
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        sql = f"SELECT * FROM events {where_sql} ORDER BY timestamp ASC LIMIT ?"
-        params.append(max(1, min(limit, 5000)))
+        sql = f"SELECT * FROM events {where_sql} ORDER BY timestamp ASC LIMIT ? OFFSET ?"
+        params.extend([max(1, min(limit, 5000)), max(0, offset)])
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
             return [
@@ -513,6 +543,8 @@ class FrameIndexer:
         end_ts: float | None = None,
         zone: str | None = None,
         limit: int = 100,
+        offset: int = 0,
+        time_windows: list[tuple[float, float]] | None = None,
     ) -> list[dict[str, Any]]:
         clauses = ["telemetry_json IS NOT NULL"]
         params: list[Any] = []
@@ -522,20 +554,22 @@ class FrameIndexer:
         if zone:
             clauses.append("LOWER(zone) LIKE ?")
             params.append(f"%{zone.lower()}%")
-        if start_ts is not None:
-            clauses.append("timestamp >= ?")
-            params.append(start_ts)
-        if end_ts is not None:
-            clauses.append("timestamp <= ?")
-            params.append(end_ts)
+        _append_time_filters(
+            clauses,
+            params,
+            "timestamp",
+            start_ts=start_ts,
+            end_ts=end_ts,
+            time_windows=time_windows,
+        )
 
         sql = (
             "SELECT frame_id, session_id, frame_number, timestamp, timestamp_iso, "
             "telemetry_json, telemetry_delta_sec FROM frames WHERE "
             + " AND ".join(clauses)
-            + " ORDER BY timestamp ASC LIMIT ?"
+            + " ORDER BY timestamp ASC LIMIT ? OFFSET ?"
         )
-        params.append(max(1, min(limit, 5000)))
+        params.extend([max(1, min(limit, 5000)), max(0, offset)])
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
             output = []
@@ -551,6 +585,12 @@ class FrameIndexer:
         self,
         vehicle_query: str | None = None,
         session_id: str | None = None,
+        zone: str | None = None,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        time_windows: list[tuple[float, float]] | None = None,
+        limit: int = 200,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         vehicle_classes = ("car", "truck", "van", "forklift", "vehicle")
         placeholders = ",".join("?" for _ in vehicle_classes)
@@ -559,6 +599,17 @@ class FrameIndexer:
         if session_id:
             clauses.append("fo.session_id = ?")
             params.append(session_id)
+        if zone:
+            clauses.append("LOWER(fo.zone) LIKE ?")
+            params.append(f"%{zone.lower()}%")
+        _append_time_filters(
+            clauses,
+            params,
+            "fo.timestamp",
+            start_ts=start_ts,
+            end_ts=end_ts,
+            time_windows=time_windows,
+        )
         if vehicle_query:
             tokens = [t for t in re.findall(r"[a-z0-9]+", vehicle_query.lower()) if t]
             for tok in tokens:
@@ -574,7 +625,9 @@ class FrameIndexer:
             JOIN frames f ON fo.frame_id = f.frame_id
             WHERE {' AND '.join(clauses)}
             ORDER BY fo.timestamp ASC
+            LIMIT ? OFFSET ?
         """
+        params.extend([max(1, min(limit, 5000)), max(0, offset)])
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
@@ -585,6 +638,11 @@ class FrameIndexer:
         severity: str | None = None,
         rule_name: str | None = None,
         limit: int = 100,
+        zone: str | None = None,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        time_windows: list[tuple[float, float]] | None = None,
+        offset: int = 0,
     ) -> list[SecurityAlert]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -597,9 +655,20 @@ class FrameIndexer:
         if rule_name:
             clauses.append("LOWER(rule_name) = ?")
             params.append(rule_name.lower())
+        if zone:
+            clauses.append("LOWER(zone) LIKE ?")
+            params.append(f"%{zone.lower()}%")
+        _append_time_filters(
+            clauses,
+            params,
+            "timestamp",
+            start_ts=start_ts,
+            end_ts=end_ts,
+            time_windows=time_windows,
+        )
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        sql = f"SELECT * FROM alerts {where_sql} ORDER BY timestamp ASC LIMIT ?"
-        params.append(max(1, min(limit, 5000)))
+        sql = f"SELECT * FROM alerts {where_sql} ORDER BY timestamp ASC LIMIT ? OFFSET ?"
+        params.extend([max(1, min(limit, 5000)), max(0, offset)])
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
             return [

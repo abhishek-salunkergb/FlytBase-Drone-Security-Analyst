@@ -59,8 +59,40 @@ class AgentResponse:
     error: str | None = None
 
 
+def _resolve_pinned_session(
+    requested_session_id: str,
+    pinned_session_id: str | None,
+) -> tuple[str | None, str | None]:
+    """Enforce active session pinning; reject conflicting session_id tool arguments."""
+    req = requested_session_id.strip()
+    if pinned_session_id:
+        if req and req != pinned_session_id:
+            return None, json.dumps(
+                {
+                    "error": (
+                        f"Session isolation error: active session is pinned to "
+                        f"'{pinned_session_id}'; cannot query '{req}'."
+                    )
+                }
+            )
+        return pinned_session_id, None
+    return (req or None), None
+
+
+def _normalize_time_windows(
+    time_windows: list[list[float]] | None,
+) -> list[tuple[float, float]] | None:
+    if not time_windows:
+        return None
+    normalized: list[tuple[float, float]] = []
+    for item in time_windows:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            normalized.append((float(item[0]), float(item[1])))
+    return normalized or None
+
+
 def build_security_tools(indexer: FrameIndexer, default_session_id: str | None = None):
-    """Build LangChain `@tool` functions bound to `FrameIndexer`."""
+    """Build LangChain `@tool` functions bound to `FrameIndexer` and pinned to `default_session_id`."""
 
     @tool
     def search_frames(
@@ -70,11 +102,14 @@ def build_security_tools(indexer: FrameIndexer, default_session_id: str | None =
         event_type: str = "",
         start_ts: float | None = None,
         end_ts: float | None = None,
+        time_windows: list[list[float]] | None = None,
         session_id: str = "",
         limit: int = 20,
     ) -> str:
-        """Search indexed drone frames by FTS5 text query, object class/descriptor, zone, event_type, time range, or session_id."""
-        sid = session_id or default_session_id or None
+        """Search indexed drone frames by FTS5 text query, object class/descriptor, zone, event_type, time range/windows, or pinned session_id."""
+        sid, err = _resolve_pinned_session(session_id, default_session_id)
+        if err:
+            return err
         rows = indexer.search_frames(
             query=query or None,
             obj=obj or None,
@@ -82,6 +117,7 @@ def build_security_tools(indexer: FrameIndexer, default_session_id: str | None =
             event_type=event_type or None,
             start_ts=start_ts,
             end_ts=end_ts,
+            time_windows=_normalize_time_windows(time_windows),
             session_id=sid,
             limit=limit,
         )
@@ -109,17 +145,21 @@ def build_security_tools(indexer: FrameIndexer, default_session_id: str | None =
         object_query: str = "",
         start_ts: float | None = None,
         end_ts: float | None = None,
+        time_windows: list[list[float]] | None = None,
         session_id: str = "",
         limit: int = 50,
     ) -> str:
-        """Search indexed security/analytics events by event_type, zone, object_query, time range, or session_id."""
-        sid = session_id or default_session_id or None
+        """Search indexed security/analytics events by event_type, zone, object_query, time range/windows, or pinned session_id."""
+        sid, err = _resolve_pinned_session(session_id, default_session_id)
+        if err:
+            return err
         rows = indexer.search_events(
             event_type=event_type or None,
             zone=zone or None,
             object_query=object_query or None,
             start_ts=start_ts,
             end_ts=end_ts,
+            time_windows=_normalize_time_windows(time_windows),
             session_id=sid,
             limit=limit,
         )
@@ -130,27 +170,46 @@ def build_security_tools(indexer: FrameIndexer, default_session_id: str | None =
         zone: str = "",
         start_ts: float | None = None,
         end_ts: float | None = None,
+        time_windows: list[list[float]] | None = None,
         session_id: str = "",
         limit: int = 50,
     ) -> str:
         """Retrieve drone telemetry records (GPS lat/lon, altitude, flight status, zone) associated with frames."""
-        sid = session_id or default_session_id or None
+        sid, err = _resolve_pinned_session(session_id, default_session_id)
+        if err:
+            return err
         rows = indexer.get_telemetry(
             session_id=sid,
             start_ts=start_ts,
             end_ts=end_ts,
+            time_windows=_normalize_time_windows(time_windows),
             zone=zone or None,
             limit=limit,
         )
         return json.dumps(rows)
 
     @tool
-    def get_vehicle_history(vehicle_query: str = "", session_id: str = "") -> str:
+    def get_vehicle_history(
+        vehicle_query: str = "",
+        zone: str = "",
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        time_windows: list[list[float]] | None = None,
+        session_id: str = "",
+        limit: int = 200,
+    ) -> str:
         """Retrieve vehicle observations across frames, including confirmed track IDs and probable re-identification evidence."""
-        sid = session_id or default_session_id or None
+        sid, err = _resolve_pinned_session(session_id, default_session_id)
+        if err:
+            return err
         rows = indexer.get_vehicle_history(
             vehicle_query=vehicle_query or None,
             session_id=sid,
+            zone=zone or None,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            time_windows=_normalize_time_windows(time_windows),
+            limit=limit,
         )
         return json.dumps(rows)
 
@@ -158,23 +217,35 @@ def build_security_tools(indexer: FrameIndexer, default_session_id: str | None =
     def get_alerts(
         severity: str = "",
         rule_name: str = "",
+        zone: str = "",
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        time_windows: list[list[float]] | None = None,
         session_id: str = "",
         limit: int = 50,
     ) -> str:
-        """Retrieve deterministic security alerts triggered for the session."""
-        sid = session_id or default_session_id or None
+        """Retrieve deterministic security alerts triggered for the pinned session."""
+        sid, err = _resolve_pinned_session(session_id, default_session_id)
+        if err:
+            return err
         rows = indexer.get_alerts(
             session_id=sid,
             severity=severity or None,
             rule_name=rule_name or None,
+            zone=zone or None,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            time_windows=_normalize_time_windows(time_windows),
             limit=limit,
         )
         return json.dumps([a.model_dump() for a in rows])
 
     @tool
     def summarize_session(session_id: str = "") -> str:
-        """Generate a grounded one-sentence and one-paragraph summary of a patrol session from indexed SQLite records."""
-        sid = session_id or default_session_id
+        """Generate a grounded one-sentence and one-paragraph summary of the pinned patrol session."""
+        sid, err = _resolve_pinned_session(session_id, default_session_id)
+        if err:
+            return err
         if not sid:
             sessions = indexer.list_sessions()
             if not sessions:
@@ -225,6 +296,10 @@ def _build_chat_model(provider: str | None = None, model: str | None = None) -> 
 
 
 def _parse_hour_minute(hour_str: str, min_str: str | None, ampm: str | None) -> tuple[int, int]:
+    if hour_str == "midnight":
+        return 0, 0
+    if hour_str == "noon":
+        return 12, 0
     h = int(hour_str)
     m = int(min_str) if min_str else 0
     if ampm:
@@ -240,17 +315,36 @@ def _extract_time_window_from_question(
     frames_in_session: list[Any],
     tz_name: str = "UTC",
 ) -> list[tuple[float, float]] | None:
-    """Parse natural-language time windows across multi-day sessions in local timezone."""
+    """Parse natural-language time windows ('between X and Y', 'from X to Y') in local timezone."""
     q = question.lower()
     m = re.search(
-        r"between\s+(midnight|\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s+and\s+(midnight|\d{1,2})(?::(\d{2}))?\s*(am|pm)?",
+        r"\b(between|from)\s+"
+        r"(midnight|noon|\d{1,2})(?::(\d{2}))?\s*(am|pm)?"
+        r"\s+(?:and|to|-)\s+"
+        r"(midnight|noon|\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",
         q,
     )
     if not m:
         return None
 
-    sh, sm = (0, 0) if m.group(1) == "midnight" else _parse_hour_minute(m.group(1), m.group(2), m.group(3))
-    eh, em = (0, 0) if m.group(4) == "midnight" else _parse_hour_minute(m.group(4), m.group(5), m.group(6))
+    prep = m.group(1)
+    has_explicit_unit = any(
+        [
+            m.group(2) in {"midnight", "noon"},
+            m.group(5) in {"midnight", "noon"},
+            m.group(3) is not None,
+            m.group(6) is not None,
+            m.group(4) is not None,
+            m.group(7) is not None,
+        ]
+    )
+    if prep == "from" and not has_explicit_unit:
+        return None
+
+    sh, sm = _parse_hour_minute(m.group(2), m.group(3), m.group(4))
+    eh, em = _parse_hour_minute(m.group(5), m.group(6), m.group(7))
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+        return None
 
     if not frames_in_session:
         return None
@@ -275,10 +369,102 @@ def _extract_time_window_from_question(
     return windows
 
 
+def _extract_message_text(content: Any) -> str:
+    """Normalize LangChain AIMessage / ToolMessage content across string and block-list formats."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                if item:
+                    parts.append(item)
+            elif isinstance(item, dict):
+                text_val = item.get("text")
+                if text_val:
+                    parts.append(str(text_val))
+        return "\n".join(parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
+def _count_tool_records(out_messages: list[Any]) -> int:
+    """Count total returned database records across ToolMessage payloads."""
+    total = 0
+    for msg in out_messages:
+        if getattr(msg, "type", None) != "tool":
+            continue
+        raw = _extract_message_text(getattr(msg, "content", ""))
+        if not raw.strip():
+            continue
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, list):
+            total += len(parsed)
+        elif isinstance(parsed, dict) and "error" not in parsed:
+            total += 1
+    return total
+
+
 def _in_windows(ts: float, windows: list[tuple[float, float]] | None) -> bool:
     if not windows:
         return True
     return any(start <= ts <= end for start, end in windows)
+
+
+_KNOWN_DEFAULT_ZONES = (
+    "main_gate_restricted",
+    "main_gate",
+    "restricted_zone",
+    "perimeter_north",
+    "loading_bay",
+    "hover_monitoring",
+)
+_VEHICLE_CANONICAL_MAP = {
+    "trucks": "truck",
+    "truck": "truck",
+    "pickup trucks": "pickup truck",
+    "pickup truck": "pickup truck",
+    "cars": "car",
+    "car": "car",
+    "vans": "van",
+    "van": "van",
+    "forklifts": "forklift",
+    "forklift": "forklift",
+    "vehicles": "vehicle",
+    "vehicle": "vehicle",
+}
+_FTS_STOPWORDS = {
+    "what", "when", "where", "who", "whom", "whose", "which", "how",
+    "were", "was", "are", "is", "did", "does", "do", "has", "have", "had",
+    "been", "can", "could", "would", "should", "there", "any", "all",
+    "some", "the", "and", "for", "with", "near", "from", "into", "onto",
+    "show", "tell", "list", "give", "find", "about", "seen", "detected",
+    "observed", "found", "logged", "recorded", "today", "session", "patrol",
+}
+
+
+def _extract_zone_from_question(q: str, session_frames: list[Any]) -> str | None:
+    candidate_zones = sorted(
+        {*_KNOWN_DEFAULT_ZONES, *(str(f.zone) for f in session_frames if getattr(f, "zone", None))},
+        key=len,
+        reverse=True,
+    )
+    for z in candidate_zones:
+        pattern = r"\b" + re.escape(z).replace("_", r"[_\s]") + r"\b"
+        if re.search(pattern, q):
+            return z
+    if re.search(r"\b(?:loading\s+dock|dock)\b", q):
+        return "loading_bay"
+    if re.search(r"\bnorth\s+perimeter\b", q):
+        return "perimeter_north"
+    if re.search(r"\bgate\b", q):
+        gate_zones = [z for z in candidate_zones if "gate" in z.lower()]
+        return gate_zones[0] if len(gate_zones) == 1 else "gate"
+    return None
 
 
 class DroneSecurityAgent:
@@ -366,14 +552,19 @@ class DroneSecurityAgent:
                 name = call.get("name") if isinstance(call, dict) else getattr(call, "name", None)
                 if name:
                     tools_called.append(str(name))
-        final_text = str(getattr(out_messages[-1], "content", "")) if out_messages else ""
+        final_text = (
+            _extract_message_text(getattr(out_messages[-1], "content", ""))
+            if out_messages
+            else ""
+        )
+        records_count = _count_tool_records(out_messages)
         ctx.history.append((question, final_text))
         return AgentResponse(
             answer=final_text,
             mode="langchain_llm",
             tools_called=tools_called,
             session_id=ctx.session_id,
-            raw_records_count=len(tools_called),
+            raw_records_count=records_count,
         )
 
     def _ask_deterministic_tools(
@@ -384,27 +575,36 @@ class DroneSecurityAgent:
         sid = ctx.session_id or ""
         tools_called: list[str] = []
 
-        zone_match = re.search(
-            r"(main[_\s]gate|restricted[_\s]zone|perimeter[_\s]north|loading[_\s]bay|hover[_\s]monitoring)",
-            q,
-        )
-        zone = zone_match.group(1).replace(" ", "_") if zone_match else None
+        session_frames = self.indexer.search_frames(session_id=sid or None, limit=5000)
+        zone = _extract_zone_from_question(q, session_frames)
         if zone:
             ctx.last_zone = zone
         elif any(p in q for p in ("there", "that zone", "same area", "same gate")):
             zone = ctx.last_zone
 
         veh_match = re.search(
-            r"\b((?:blue|red|white|black|silver|gray)\s+)?(truck|pickup truck|car|van|forklift|vehicle)\b",
+            r"\b((?:blue|red|white|black|silver|gray|grey)\s+)?"
+            r"(pickup trucks?|trucks?|cars?|vans?|forklifts?|vehicles?)\b",
             q,
         )
-        obj_query = veh_match.group(0).strip() if veh_match else None
-        if obj_query:
+        person_match = re.search(
+            r"\b(people|persons?|pedestrians?|workers?|intruders?|individuals?|guards?|men|women|anyone|someone)\b",
+            q,
+        )
+        obj_query: str | None = None
+        if veh_match:
+            color = veh_match.group(1) or ""
+            noun = _VEHICLE_CANONICAL_MAP.get(veh_match.group(2), veh_match.group(2))
+            obj_query = f"{color}{noun}".strip()
             ctx.last_object = obj_query
-        elif any(p in q for p in ("it", "that truck", "that vehicle", "that car", "again", "more than once")):
+        elif person_match:
+            ctx.last_object = "person"
+        elif any(
+            p in q
+            for p in ("it", "that truck", "that vehicle", "that car", "again", "more than once", "they", "them")
+        ):
             obj_query = ctx.last_object
 
-        session_frames = self.indexer.search_frames(session_id=sid or None, limit=5000)
         parsed_windows = _extract_time_window_from_question(q, session_frames, tz_name=self.timezone)
         if parsed_windows is not None:
             ctx.last_time_window = parsed_windows
@@ -415,6 +615,7 @@ class DroneSecurityAgent:
         else:
             time_windows = ctx.last_time_window
 
+        win_list = [[s, e] for s, e in time_windows] if time_windows else None
         win_start = min(s for s, _ in time_windows) if time_windows else None
         win_end = max(e for _, e in time_windows) if time_windows else None
 
@@ -422,7 +623,7 @@ class DroneSecurityAgent:
             raw = tool_map["summarize_session"].invoke({"session_id": sid})
             tools_called.append("summarize_session")
             data = json.loads(raw)
-            alerts_raw = tool_map["get_alerts"].invoke({"session_id": sid})
+            alerts_raw = tool_map["get_alerts"].invoke({"session_id": sid, "limit": 200})
             tools_called.append("get_alerts")
             alerts = json.loads(alerts_raw)
             if "error" in data:
@@ -435,12 +636,27 @@ class DroneSecurityAgent:
             ctx.history.append((question, answer))
             return AgentResponse(answer, "deterministic_tool_fallback", tools_called, ctx.session_id, len(alerts))
 
-        if any(k in q for k in ("alert", "alerts", "loiter", "restricted")):
-            raw = tool_map["get_alerts"].invoke({"session_id": sid})
+        is_person_query = bool(person_match) or (obj_query == "person")
+        is_vehicle_query = any(
+            k in q
+            for k in ("vehicle", "truck", "car", "van", "forklift", "entered", "more than once", "again")
+        ) or (
+            bool(obj_query) and any(v in (obj_query or "") for v in ("truck", "car", "van", "forklift", "vehicle"))
+        )
+
+        if any(k in q for k in ("alert", "alerts", "loiter", "near miss", "near-miss", "restricted hours", "restricted-hours")) or (
+            "restricted" in q and not is_person_query and not is_vehicle_query
+        ):
+            raw = tool_map["get_alerts"].invoke(
+                {
+                    "zone": zone or "",
+                    "time_windows": win_list,
+                    "session_id": sid,
+                    "limit": 200,
+                }
+            )
             tools_called.append("get_alerts")
             alerts = [a for a in json.loads(raw) if _in_windows(a["timestamp"], time_windows)]
-            if zone:
-                alerts = [a for a in alerts if zone in a["zone"].lower()]
             if not alerts:
                 answer = "Observed Facts: No security alerts matched that query in the indexed records."
             else:
@@ -454,7 +670,14 @@ class DroneSecurityAgent:
 
         if any(k in q for k in ("telemetry", "altitude", "gps", "lat", "lon", "flight status")):
             raw = tool_map["get_telemetry"].invoke(
-                {"zone": zone or "", "start_ts": win_start, "end_ts": win_end, "session_id": sid}
+                {
+                    "zone": zone or "",
+                    "start_ts": win_start,
+                    "end_ts": win_end,
+                    "time_windows": win_list,
+                    "session_id": sid,
+                    "limit": 200,
+                }
             )
             tools_called.append("get_telemetry")
             rows = [r for r in json.loads(raw) if _in_windows(r["timestamp"], time_windows)]
@@ -463,24 +686,25 @@ class DroneSecurityAgent:
             else:
                 lines = [
                     f"- {r['timestamp_iso']} | zone={r['zone']} | ({r['lat']}, {r['lon']}) | alt={r['altitude_m']}m | {r['flight_status']}"
-                    for r in rows[:10]
+                    for r in rows[:15]
                 ]
                 answer = f"**Observed Telemetry ({len(rows)} samples):**\n" + "\n".join(lines)
             ctx.history.append((question, answer))
             return AgentResponse(answer, "deterministic_tool_fallback", tools_called, ctx.session_id, len(rows))
 
-        if any(
-            k in q
-            for k in ("vehicle", "truck", "car", "van", "forklift", "entered", "more than once", "again")
-        ) or (
-            obj_query and any(v in obj_query for v in ("truck", "car", "van", "forklift", "vehicle"))
-        ):
+        if is_vehicle_query:
             v_query = "" if (obj_query in {"vehicle", "vehicles"} or not obj_query) else obj_query
-            raw = tool_map["get_vehicle_history"].invoke({"vehicle_query": v_query, "session_id": sid})
+            raw = tool_map["get_vehicle_history"].invoke(
+                {
+                    "vehicle_query": v_query,
+                    "zone": zone or "",
+                    "time_windows": win_list,
+                    "session_id": sid,
+                    "limit": 200,
+                }
+            )
             tools_called.append("get_vehicle_history")
             rows = [r for r in json.loads(raw) if _in_windows(r["timestamp"], time_windows)]
-            if zone:
-                rows = [r for r in rows if zone in r["zone"].lower()]
             if not rows:
                 answer = (
                     f"Unknown / Not Observed: No vehicle observations matching "
@@ -510,12 +734,72 @@ class DroneSecurityAgent:
             ctx.history.append((question, answer))
             return AgentResponse(answer, "deterministic_tool_fallback", tools_called, ctx.session_id, len(rows))
 
+        if is_person_query:
+            raw_frames = tool_map["search_frames"].invoke(
+                {
+                    "obj": "person",
+                    "zone": zone or "",
+                    "time_windows": win_list,
+                    "session_id": sid,
+                    "limit": 200,
+                }
+            )
+            tools_called.append("search_frames")
+            frames = [f for f in json.loads(raw_frames) if _in_windows(f["timestamp"], time_windows)]
+
+            raw_events = tool_map["search_events"].invoke(
+                {
+                    "object_query": "person",
+                    "zone": zone or "",
+                    "time_windows": win_list,
+                    "session_id": sid,
+                    "limit": 200,
+                }
+            )
+            tools_called.append("search_events")
+            events = [e for e in json.loads(raw_events) if _in_windows(e["timestamp"], time_windows)]
+
+            alerts: list[dict[str, Any]] = []
+            if any(w in q for w in ("intruder", "unauthorized", "trespass", "restricted")):
+                raw_alerts = tool_map["get_alerts"].invoke(
+                    {"zone": zone or "", "time_windows": win_list, "session_id": sid, "limit": 200}
+                )
+                tools_called.append("get_alerts")
+                alerts = [a for a in json.loads(raw_alerts) if _in_windows(a["timestamp"], time_windows)]
+
+            if not frames and not events and not alerts:
+                answer = "Unknown / Not Observed: No person detections or intruder alerts matched that query in indexed records."
+            else:
+                fr_lines = [
+                    f"- {f['timestamp_iso']} | zone={f['zone']} ({f['vlm_status']}): {f['description']}"
+                    for f in frames[:15]
+                ]
+                parts = [f"**Observed Person Detections ({len(frames)} frame(s), {len(events)} event(s)):**"]
+                parts.extend(fr_lines or ["- No frame rows returned."])
+                if alerts:
+                    parts.append(f"\n**Related Security Alerts ({len(alerts)}):**")
+                    parts.extend(
+                        f"- [{a['severity'].upper()}] {a['title']} ({a['timestamp_iso']}) — {a['description']}"
+                        for a in alerts[:10]
+                    )
+                elif any(w in q for w in ("intruder", "unauthorized", "trespass")):
+                    parts.append(
+                        "\n**Note:** Detections record `person` observations from indexed frames; "
+                        "no separate security alerts classified them as intruders."
+                    )
+                answer = "\n".join(parts)
+            total = len(frames) + len(events) + len(alerts)
+            ctx.history.append((question, answer))
+            return AgentResponse(answer, "deterministic_tool_fallback", tools_called, ctx.session_id, total)
+
         if time_windows or "event" in q or "happened" in q or zone:
             ev_args: dict[str, Any] = {
                 "zone": zone or "",
                 "start_ts": win_start,
                 "end_ts": win_end,
+                "time_windows": win_list,
                 "session_id": sid,
+                "limit": 200,
             }
             raw_events = tool_map["search_events"].invoke(ev_args)
             tools_called.append("search_events")
@@ -525,7 +809,9 @@ class DroneSecurityAgent:
                 "zone": zone or "",
                 "start_ts": win_start,
                 "end_ts": win_end,
+                "time_windows": win_list,
                 "session_id": sid,
+                "limit": 200,
             }
             raw_frames = tool_map["search_frames"].invoke(fr_args)
             tools_called.append("search_frames")
@@ -556,9 +842,16 @@ class DroneSecurityAgent:
         keywords = " ".join(
             w
             for w in re.findall(r"[A-Za-z0-9_]+", q)
-            if len(w) > 2 and w not in {"what", "when", "where", "show", "tell", "about", "there"}
+            if len(w) > 2 and w not in _FTS_STOPWORDS
         )
-        raw_frames = tool_map["search_frames"].invoke({"query": keywords, "session_id": sid})
+        if not keywords:
+            answer = "Unknown / Not Observed: No searchable objects, zones, or keywords were identified in your query."
+            ctx.history.append((question, answer))
+            return AgentResponse(answer, "deterministic_tool_fallback", tools_called, ctx.session_id, 0)
+
+        raw_frames = tool_map["search_frames"].invoke(
+            {"query": keywords, "time_windows": win_list, "session_id": sid, "limit": 200}
+        )
         tools_called.append("search_frames")
         frames = json.loads(raw_frames)
         if not frames:

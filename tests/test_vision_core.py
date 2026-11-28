@@ -72,3 +72,16 @@ def test_spatial_monitor_zone_dwell_line_and_near_miss():
     )
     ev3 = monitor.evaluate(tr, timestamp=104.5)
     assert {e.event_type for e in ev3} == {"dwell", "near_miss"}
+    assert monitor.active_zones(tr) == ["restricted_zone"]
+
+    # Frame 4: person exits zone -> zone_exit & active_zones becomes empty
+    tr = tracker.update([VisualDetection((40, 140, 60, 180), 0.9, 0, "person")])
+    ev4 = monitor.evaluate(tr, timestamp=106.0)
+    assert any(e.event_type == "zone_exit" for e in ev4)
+    assert monitor.active_zones(tr) == []
+
+    # Frame 5: person re-enters zone -> zone_enter & active_zones reports zone again
+    tr = tracker.update([VisualDetection((125, 140, 145, 180), 0.9, 0, "person")])
+    ev5 = monitor.evaluate(tr, timestamp=107.0)
+    assert any(e.event_type == "zone_enter" for e in ev5)
+    assert monitor.active_zones(tr) == ["restricted_zone"]

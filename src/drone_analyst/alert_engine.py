@@ -100,6 +100,7 @@ class SecurityAlertEngine:
         transitioned_tids: set[int] = set()
 
         # 1. Process spatial transitions from SpatialMonitor
+        active_loiter_keys: set[tuple[str, str]] = set()
         for ev in spatial_events:
             if ev.track_id is not None:
                 transitioned_tids.add(ev.track_id)
@@ -129,6 +130,11 @@ class SecurityAlertEngine:
                     metadata=dict(ev.metadata),
                 )
             )
+
+            if ev.event_type == "zone_exit" and ev.track_id is not None:
+                exit_key = (ev_zone, f"track_{ev.track_id}")
+                self._loiter_start.pop(exit_key, None)
+                self._loiter_alerted.discard(exit_key)
 
             if ev.event_type == "near_miss" and self.config.near_miss_enabled:
                 pair = tuple(ev.metadata.get("track_ids", [ev.track_id]))
@@ -166,28 +172,37 @@ class SecurityAlertEngine:
                     alerts.append(alt)
 
             elif ev.event_type == "dwell" and (ev.class_name or "") in self.config.loitering_classes:
-                dedup = f"loitering:{ev_zone}:track_{ev.track_id}"
-                alt = self._make_alert(
-                    session_id=session_id,
-                    rule_name="person_loitering",
-                    severity="high",
-                    zone=ev_zone,
-                    timestamp=timestamp,
-                    title=f"Person loitering in {ev_zone}",
-                    description=ev.message,
-                    evidence={
-                        "track_id": ev.track_id,
-                        "threshold_seconds": ev.metadata.get("threshold_seconds"),
-                        "source": "SpatialMonitor",
-                    },
-                    dedup_key=dedup,
-                    frame_ids=[frame_id],
+                spatial_lkey = (
+                    (ev_zone, f"track_{ev.track_id}")
+                    if ev.track_id is not None
+                    else (ev_zone, ev.class_name or "person")
                 )
-                if alt:
-                    alerts.append(alt)
+                active_loiter_keys.add(spatial_lkey)
+                self._loiter_start.setdefault(spatial_lkey, timestamp)
+                if spatial_lkey not in self._loiter_alerted:
+                    # Mark as alerted for the active dwell episode even if cooldown drops repeat alerts
+                    self._loiter_alerted.add(spatial_lkey)
+                    dedup = f"loitering:{ev_zone}:{spatial_lkey[1]}"
+                    alt = self._make_alert(
+                        session_id=session_id,
+                        rule_name="person_loitering",
+                        severity="high",
+                        zone=ev_zone,
+                        timestamp=timestamp,
+                        title=f"Person loitering in {ev_zone}",
+                        description=ev.message,
+                        evidence={
+                            "track_id": ev.track_id,
+                            "threshold_seconds": ev.metadata.get("threshold_seconds"),
+                            "source": "SpatialMonitor",
+                        },
+                        dedup_key=dedup,
+                        frame_ids=[frame_id],
+                    )
+                    if alt:
+                        alerts.append(alt)
 
         # 2. Always preserve object_observed events and evaluate object/history rules
-        active_loiter_keys: set[tuple[str, str]] = set()
         for obj in objects:
             entity_key = (
                 f"track_{obj.track_id}"

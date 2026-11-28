@@ -15,6 +15,7 @@ from drone_analyst.video_processor import (
     default_simulated_scenario,
 )
 from drone_analyst.vision.detector import VisualDetection
+from drone_analyst.vision.spatial import PerimeterLine, SpatialMonitor, ZoneDefinition
 from drone_analyst.vision.tracker import IoUCentroidTracker, TrackedObject
 
 
@@ -249,3 +250,121 @@ def test_entity_memory_observations_increment_across_explicit_track_id():
     eid = objs[0].probable_match_id
     assert eid is not None
     assert linker._entities[eid].observations == 3
+
+
+def test_duplicate_loitering_suppressed_while_separate_incidents_preserved():
+    zone = ZoneDefinition(
+        "restricted_zone",
+        [(100.0, 100.0), (250.0, 100.0), (250.0, 250.0), (100.0, 250.0)],
+        classes={"person"},
+        dwell_seconds=2.0,
+    )
+    cfg = SecurityRulesConfig(
+        restricted_zones={"restricted_zone"},
+        spatial_zones=[zone],
+        loitering_threshold_seconds=2.0,
+        alert_cooldown_seconds=5.0,
+        restricted_hours_enabled=False,
+    )
+    monitor = SpatialMonitor([zone], ([] if False else list[PerimeterLine]()))
+    engine = SecurityAlertEngine(cfg)
+    linker = CrossFrameEntityLinker()
+
+    p1_in = TrackedObject(1, VisualDetection((140, 140, 170, 190), 0.95, 0, "person"), [(155, 165)])
+    p1_out = TrackedObject(1, VisualDetection((20, 140, 50, 190), 0.95, 0, "person"), [(35, 165)])
+    p2_in = TrackedObject(2, VisualDetection((180, 140, 210, 190), 0.95, 0, "person"), [(195, 165)])
+
+    all_loiter_alerts = []
+    # Continuous presence across t=100, 103 (dwell fires), 115, 130 (>> 5s cooldown):
+    # MUST produce only ONE loitering alert for track #1's continuous incident.
+    for idx, ts in enumerate((100.0, 103.0, 115.0, 130.0)):
+        sev = monitor.evaluate([p1_in], timestamp=ts)
+        objs = linker.link_cv_tracks([p1_in], timestamp=ts, zone="restricted_zone", frame_id=f"f{idx}")
+        _, alerts = engine.evaluate_frame("s", f"f{idx}", ts, "restricted_zone", objs, sev)
+        all_loiter_alerts.extend(a for a in alerts if a.rule_name == "person_loitering")
+    assert len(all_loiter_alerts) == 1
+
+    # Different entity (track #2) in the same zone fires its own legitimate alert
+    monitor.evaluate([p1_in, p2_in], timestamp=131.0)
+    objs_p2 = linker.link_cv_tracks([p1_in, p2_in], timestamp=134.0, zone="restricted_zone", frame_id="f_p2")
+    sev_p2 = monitor.evaluate([p1_in, p2_in], timestamp=134.0)
+    _, al_p2 = engine.evaluate_frame("s", "f_p2", 134.0, "restricted_zone", objs_p2, sev_p2)
+    assert len([a for a in al_p2 if a.rule_name == "person_loitering"]) == 1
+
+    # Track #1 exits and later re-enters (> cooldown) -> separate incident MUST fire
+    sev_exit = monitor.evaluate([p1_out], timestamp=140.0)
+    objs_exit = linker.link_cv_tracks([p1_out], timestamp=140.0, zone="hover_monitoring", frame_id="f_exit")
+    engine.evaluate_frame("s", "f_exit", 140.0, "hover_monitoring", objs_exit, sev_exit)
+
+    sev_re1 = monitor.evaluate([p1_in], timestamp=150.0)
+    objs_re1 = linker.link_cv_tracks([p1_in], timestamp=150.0, zone="restricted_zone", frame_id="f_re1")
+    engine.evaluate_frame("s", "f_re1", 150.0, "restricted_zone", objs_re1, sev_re1)
+
+    sev_re2 = monitor.evaluate([p1_in], timestamp=153.0)
+    objs_re2 = linker.link_cv_tracks([p1_in], timestamp=153.0, zone="restricted_zone", frame_id="f_re2")
+    _, al_re2 = engine.evaluate_frame("s", "f_re2", 153.0, "restricted_zone", objs_re2, sev_re2)
+    assert len([a for a in al_re2 if a.rule_name == "person_loitering"]) == 1
+
+
+def test_sql_time_window_completeness_over_50_records_and_pagination(tmp_path: Path):
+    indexer = FrameIndexer(tmp_path / "multiday_50.db")
+    try:
+        proc = DroneVideoProcessor(indexer=indexer)
+        # Day 1 00:30 UTC: 2 midnight-window truck/alert frames
+        # Day 1 11:00 UTC: 65 daytime frames with trucks/alerts (would consume LIMIT 50 if unfiltered)
+        # Day 2 00:45 UTC: 2 midnight-window car/alert frames
+        d1_night = 1_764_203_400.0  # 2025-11-27T00:30:00Z
+        d1_day = 1_764_241_200.0    # 2025-11-27T11:00:00Z
+        d2_night = 1_764_290_700.0  # 2025-11-28T00:45:00Z
+
+        frames: list[SimulatedFrameInput] = [
+            SimulatedFrameInput(
+                d1_night + i * 20.0,
+                "Blue truck at restricted_zone on day 1 night.",
+                "restricted_zone",
+                [{"class_name": "truck", "descriptor": "blue truck"}],
+            )
+            for i in range(2)
+        ]
+        frames.extend(
+            SimulatedFrameInput(
+                d1_day + i * 30.0,
+                f"Daytime yellow forklift pass {i} at loading_bay.",
+                "loading_bay",
+                [{"class_name": "forklift", "descriptor": "yellow forklift"}],
+            )
+            for i in range(65)
+        )
+        frames.extend(
+            SimulatedFrameInput(
+                d2_night + i * 20.0,
+                "Red car at restricted_zone on day 2 night.",
+                "restricted_zone",
+                [{"class_name": "car", "descriptor": "red car"}],
+            )
+            for i in range(2)
+        )
+        proc.process_simulated_frames(frames, session_id="s-large")
+
+        night_windows = [
+            (1_764_201_600.0, 1_764_208_800.0),  # 2025-11-27 00:00..02:00 UTC
+            (1_764_288_000.0, 1_764_295_200.0),  # 2025-11-28 00:00..02:00 UTC
+        ]
+        matched_frames = indexer.search_frames(session_id="s-large", time_windows=night_windows, limit=10)
+        assert len(matched_frames) == 4
+        assert any("red car" in f.description.lower() for f in matched_frames)
+
+        matched_vehicles = indexer.get_vehicle_history(session_id="s-large", time_windows=night_windows, limit=10)
+        assert len(matched_vehicles) == 4
+        assert {v["class_name"] for v in matched_vehicles} == {"truck", "car"}
+
+        matched_alerts = indexer.get_alerts(session_id="s-large", time_windows=night_windows, limit=10)
+        assert any("2025-11-28" in a.timestamp_iso for a in matched_alerts)
+
+        # Pagination still works on the 65 daytime frames
+        page1 = indexer.search_frames(session_id="s-large", zone="loading_bay", limit=30, offset=0)
+        page2 = indexer.search_frames(session_id="s-large", zone="loading_bay", limit=30, offset=30)
+        page3 = indexer.search_frames(session_id="s-large", zone="loading_bay", limit=30, offset=60)
+        assert len(page1) == 30 and len(page2) == 30 and len(page3) == 5
+    finally:
+        indexer.close()

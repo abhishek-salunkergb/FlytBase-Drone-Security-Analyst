@@ -5,22 +5,21 @@ All checks below reflect actual executions on Python 3.12.10 after the final cod
 ## 1. Lint & Automated Test Suite
 
 - **Ruff (`ruff check src tests scripts`)**: Exit code `0` (**All checks passed!**).
-- **Pytest (`pytest -v`)**: Exit code `0` (**26 passed in 14.67s**).
+- **Pytest (`pytest -v`)**: Exit code `0` (**34 passed in 18.97s**, run with `DRONE_ANALYST_DB_PATH` isolated to a temporary DB).
 
 | Test File | Tests | Verified Scope |
 | :--- | :---: | :--- |
-| `tests/test_vision_core.py` | 3 | `ColorShapeDetector` 3-class HSV detection; `IoUCentroidTracker` IoU+distance continuity & expiry; `SpatialMonitor` zone enter, line cross, video-time dwell, and near-miss |
-| `tests/test_video_and_telemetry.py` | 9 | OpenCV `patrol_demo.mp4` decoding, stationary `hover_monitoring` telemetry, annotated JPEG `thumbnail_b64` storage, and `object_observed` preservation; mocked VLM `ok` object merging vs `unavailable` fallback; **mocked `OpenAIVLMClient` response & rate-limit failure**; **fenced & malformed `_parse_vlm_json` parsing**; dynamic dashboard `_resolve_dashboard_vlm`; out-of-order & stale telemetry; upload validation, corrupt/missing video errors, offline VLM; simulated patrol |
-| `tests/test_indexing_and_alerts.py` | 9 | SQLite + FTS5 disk persistence across reopen; `>500`-frame summary timestamp range (`550` frames); `confirmed_track` vs `probable_match` & same-frame rejection; **`_EntityMemory.observations` increment across explicit `track_id`s**; `Asia/Kolkata` local timezone midnight crossing; tracker-flicker `repeated_vehicle_entry` suppression; non-suppression of genuine repeated entries by distinct vehicles; loitering/restricted-zone/restricted-hours rules; cooldown deduplication |
-| `tests/test_agent_and_api.py` | 5 | Mocked LangChain `create_agent` tool invocation + `_TimeoutChatModel` `llm_error_fallback`; all 5 assignment questions + cross-session isolation; multi-day `Asia/Kolkata` time-window parsing & follow-up preservation; 12 concurrent FastAPI `/simulate` requests across 6 threads + `/api/v1/process-video` `403` path-traversal rejection + `/api/v1/upload-video` multipart upload (`200`/`400`) + **`413` oversized upload rejection** + `404` session validation |
+| `tests/test_vision_core.py` | 3 | `ColorShapeDetector` 3-class HSV detection; `IoUCentroidTracker` IoU+distance continuity & expiry; `SpatialMonitor` zone enter, continuous `active_zones()`, line cross, dwell, exit, re-entry, and near-miss |
+| `tests/test_video_and_telemetry.py` | 11 | OpenCV `patrol_demo.mp4` decoding, continuous `frame.zone` lifecycle (`entry`, intermediate frames, `dwell`, `exit`, `re-entry`), stationary `hover_monitoring` telemetry, annotated JPEG `thumbnail_b64` storage, and `object_observed` preservation; mocked VLM `ok` object merging vs `unavailable` fallback; mocked `OpenAIVLMClient` & mocked `GeminiVLMClient` (success, empty error, malformed text, timeout); plain, fenced, prose-preceded fenced, and inline `_parse_vlm_json` parsing; dynamic dashboard `_resolve_dashboard_vlm`; out-of-order & stale telemetry; upload validation, corrupt/missing video errors, offline VLM; simulated patrol |
+| `tests/test_indexing_and_alerts.py` | 11 | SQLite + FTS5 disk persistence across reopen; SQL `time_windows` completeness >50 records across multiple dates & `offset` pagination (`search_frames`, `get_alerts`, `get_vehicle_history`); `>500`-frame summary timestamp range (`550` frames); `confirmed_track` vs `probable_match` & same-frame rejection; `_EntityMemory.observations` increment across explicit `track_id`s; `Asia/Kolkata` local timezone midnight crossing; tracker-flicker `repeated_vehicle_entry` suppression; non-suppression of genuine repeated entries by distinct vehicles; duplicate loitering suppression vs separate incidents/entities; restricted-zone/restricted-hours rules; cooldown deduplication |
+| `tests/test_agent_and_api.py` | 9 | Mocked LangChain `create_agent` tool invocation, list-of-content-blocks normalization, actual `raw_records_count`, session-pinning rejection of conflicting LLM `session_id` args, and `_TimeoutChatModel` `llm_error_fallback`; all 5 assignment questions + cross-session isolation; deterministic routing for people, intruders, plural vehicles, gate aliases, negative cases, and `from X to Y` phrasing; multi-day >50-frame & `Asia/Kolkata` follow-up time windows; 12 concurrent FastAPI `/simulate` requests across 6 threads + `403`/`400`/`413`/`404` checks |
 
 ---
 
-## 2. CLI & Streamlit Verification
+## 2. Isolated CLI Verification
 
-- **Simulated Patrol (`drone-analyst simulate --session-id fix-sim`)**: Exit `0` — `6` frames, `5` events, `6` alerts.
-- **OpenCV Video (`drone-analyst process-video --source datasets/demo/patrol_demo.mp4 --session-id fix-vid --sample-every 10 --max-frames 18`)**: Exit `0` — `18` frames across `hover_monitoring` and `restricted_zone`, `62` events, `8` alerts (`perimeter_line_cross`, `person_loitering`, `restricted_zone_person`, `safety_near_miss`).
-- **Streamlit `AppTest`**: Exit `0`, 0 exceptions, 0 deprecation warnings (`Indexed Frames=18`, `Logged Events=62`, `Security Alerts=8`, `Zones Covered=2`).
+- **Simulated Patrol (`drone-analyst simulate --session-id audit-sim`, isolated DB)**: Exit `0` — `6` frames, `5` events, `6` alerts.
+- **OpenCV Video (`drone-analyst process-video --source datasets/demo/patrol_demo.mp4 --session-id audit-vid --sample-every 10 --max-frames 18`, isolated DB)**: Exit `0` — `18` frames across `hover_monitoring` and `restricted_zone`, `62` events, `8` alerts (`perimeter_line_cross`, `person_loitering`, `restricted_zone_person`, `safety_near_miss`).
 
 ---
 

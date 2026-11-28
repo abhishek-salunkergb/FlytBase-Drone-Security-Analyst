@@ -289,11 +289,17 @@ class DroneVideoProcessor:
                     tel_stream,
                     max_delta_seconds=self.rules_config.max_association_delta_seconds,
                 )
-                zone = default_zone or (tel.zone if tel else "unknown")
-                for sev in spatial_events:
-                    if sev.event_type in {"zone_enter", "dwell"} and sev.zone:
-                        zone = sev.zone
-                        break
+                occupied_zones = spatial_monitor.active_zones(tracks)
+                if default_zone:
+                    zone = default_zone
+                elif occupied_zones:
+                    zone = occupied_zones[0]
+                else:
+                    zone = tel.zone if tel else "unknown"
+                    for sev in spatial_events:
+                        if sev.event_type in {"zone_enter", "dwell"} and sev.zone:
+                            zone = sev.zone
+                            break
 
                 linked_objects = linker.link_cv_tracks(
                     tracks, timestamp=frame_ts, zone=zone, frame_id=frame_id
@@ -328,13 +334,14 @@ class DroneVideoProcessor:
                     vlm_status = "unavailable" if vlm_res.status == "unavailable" else "error"
                     vlm_error = vlm_res.error
                     vlm_unavail += 1
+                    tag = "VLM unavailable" if vlm_status == "unavailable" else "VLM error"
                     if linked_objects:
                         obj_summary = ", ".join(
                             f"{o.class_name} (track #{o.track_id})" for o in linked_objects
                         )
-                        description = f"[CV-only | VLM unavailable] Detected {obj_summary} in {zone}."
+                        description = f"[CV-only | {tag}] Detected {obj_summary} in {zone}."
                     else:
-                        description = f"[CV-only | VLM unavailable] No CV objects detected in {zone}."
+                        description = f"[CV-only | {tag}] No CV objects detected in {zone}."
 
                 sec_events, sec_alerts = alert_engine.evaluate_frame(
                     session_id=sid,

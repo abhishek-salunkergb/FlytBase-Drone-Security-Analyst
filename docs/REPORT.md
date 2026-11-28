@@ -29,12 +29,12 @@ The application is implemented independently under `src/drone_analyst/` with zer
 - Tokenized `get_vehicle_history()` matching ensures `"blue truck"` matches `"blue pickup truck"`; `get_session_stats()` computes exact SQL `MIN(timestamp)`/`MAX(timestamp)` across arbitrarily long sessions.
 
 ## 8. Experiments & Results
-- **Automated Verification**: `ruff check src tests scripts` passed (`0` errors); `26/26` `pytest` tests passed (`14.67s`), including 6-thread FastAPI/SQLite concurrency, cross-session isolation, same-frame rejection, `_EntityMemory.observations` counting, tracker-flicker vs. distinct-vehicle repeated-entry tests, multi-day `Asia/Kolkata` follow-up time windows, `>500`-frame summaries, multipart video upload (`200`/`400`/`413`), `404` session checks, path-traversal `403` rejection, mocked `OpenAIVLMClient` + fenced JSON parsing, and LLM timeout fallback.
+- **Automated Verification**: `ruff check src tests scripts` passed (`0` errors); `34/34` `pytest` tests passed (`18.97s`), including 6-thread FastAPI/SQLite concurrency, strict tool `session_id` pinning, content-block normalization and actual `raw_records_count`, cross-session isolation, continuous `frame.zone` membership (`entry`/`dwell`/`exit`/`re-entry`), unified loitering deduplication, SQL `time_windows` completeness over `>50` multi-day records, deterministic person/intruder/plural-vehicle/`from X to Y` routing, mocked `OpenAIVLMClient` & `GeminiVLMClient` + prose-fenced JSON parsing, and LLM timeout fallback.
 - **Separated Throughput**: Synthetic 1,000-frame DB ingestion reached `758.12 frames/s` (`1.3191s`, `23.055 ms` FTS5 query). Live cloud VLM/LLM latency was **not** benchmarked due to absent API keys.
 
 ## 9. AI-Assisted Development Disclosure
 See [AI_USAGE.md](AI_USAGE.md) for details of AI assistance and independent audit/verification.
 
 ## 10. Limitations & Future Improvements
-- **Limitations**: `ColorShapeDetector` handles synthetic color-coded scenes (`patrol_demo.mp4`), not real aerial video; live VLM/LLM calls and real drone hardware telemetry remain untested in this offline environment.
+- **Limitations**: `ColorShapeDetector` produces synthetic CV detections on color-coded scenes (`patrol_demo.mp4`), simulated frames provide pre-authored text (`SimulatedFrameInput`), and fallback mode emits `[CV-only | VLM unavailable]` / `[CV-only | VLM error]` descriptions without fabricated scenes; mocked VLM/LLM tests validate client/agent plumbing only—real-world aerial object detection, live cloud VLM output, and live LangChain LLM tool calls remain untested in this offline environment.
 - **Future Improvements**: Gate cloud VLM calls using `IoUCentroidTracker` entry/motion triggers, integrate live FlytBase/MAVLink telemetry, and benchmark real aerial datasets with live API keys.

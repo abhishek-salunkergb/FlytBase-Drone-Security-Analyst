@@ -6,6 +6,7 @@ import sys
 import types
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -19,6 +20,7 @@ from drone_analyst.video_processor import (
     default_simulated_scenario,
     save_uploaded_video_safely,
 )
+from drone_analyst.vision.spatial import ZoneDefinition
 from drone_analyst.vlm import (
     GeminiVLMClient,
     OpenAIVLMClient,
@@ -236,6 +238,20 @@ def test_parse_vlm_json_handles_fenced_and_malformed_outputs():
     assert desc_plain == "Person walking near main gate."
     assert plain_objs == []
 
+    prose_fenced = (
+        "Here is the security analysis for this frame:\n"
+        '```json\n{"description": "Red car near north perimeter.", "objects": [{"class_name": "car", "descriptor": "red car", "confidence": 0.9}]}\n```\n'
+        "Let me know if you need more details."
+    )
+    desc_pf, objs_pf = _parse_vlm_json(prose_fenced)
+    assert desc_pf == "Red car near north perimeter."
+    assert len(objs_pf) == 1 and objs_pf[0]["class_name"] == "car"
+
+    prose_inline = 'Analysis: {"description": "Forklift stationary.", "objects": [{"class_name": "forklift"}]}'
+    desc_pi, objs_pi = _parse_vlm_json(prose_inline)
+    assert desc_pi == "Forklift stationary."
+    assert objs_pi == [{"class_name": "forklift"}]
+
 
 def test_openai_vlm_client_mocked_response_and_failure(monkeypatch: pytest.MonkeyPatch):
     captured_kwargs: dict[str, object] = {}
@@ -288,3 +304,120 @@ def test_openai_vlm_client_mocked_response_and_failure(monkeypatch: pytest.Monke
     assert err_res.status == "unavailable"
     assert err_res.description is None
     assert "429 rate limit" in (err_res.error or "")
+
+
+def test_gemini_vlm_client_mocked_responses_and_errors(monkeypatch: pytest.MonkeyPatch):
+    def _install_fake_google(generate_fn):
+        google_pkg = types.ModuleType("google")
+        genai_mod = types.ModuleType("google.genai")
+        types_mod = types.ModuleType("google.genai.types")
+
+        class _HttpOptions:
+            def __init__(self, timeout: int):
+                self.timeout = timeout
+
+        class _Part:
+            @staticmethod
+            def from_bytes(data: bytes, mime_type: str):
+                return {"data": data, "mime_type": mime_type}
+
+        class _Models:
+            def generate_content(self, **kwargs):
+                return generate_fn(**kwargs)
+
+        class _Client:
+            def __init__(self, api_key: str, http_options=None):
+                self.api_key = api_key
+                self.http_options = http_options
+                self.models = _Models()
+
+        types_mod.HttpOptions = _HttpOptions  # type: ignore[attr-defined]
+        types_mod.Part = _Part  # type: ignore[attr-defined]
+        genai_mod.Client = _Client  # type: ignore[attr-defined]
+        genai_mod.types = types_mod  # type: ignore[attr-defined]
+        google_pkg.genai = genai_mod  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "google", google_pkg)
+        monkeypatch.setitem(sys.modules, "google.genai", genai_mod)
+        monkeypatch.setitem(sys.modules, "google.genai.types", types_mod)
+
+    frame = np.zeros((48, 64, 3), dtype=np.uint8)
+    client = GeminiVLMClient(api_key="mock-gem-key", model="gemini-2.5-flash", timeout_seconds=12.0)
+
+    # 1. Success with prose + fenced JSON
+    _install_fake_google(
+        lambda **_: types.SimpleNamespace(
+            text='Frame summary:\n```json\n{"description": "Worker near gate.", "objects": [{"class_name": "person", "descriptor": "worker", "confidence": 0.92}]}\n```'
+        )
+    )
+    ok_res = client.describe_frame(frame, context="zone=main_gate")
+    assert ok_res.status == "ok"
+    assert ok_res.description == "Worker near gate."
+    assert ok_res.objects[0]["class_name"] == "person"
+
+    # 2. Empty response -> explicit status="error"
+    _install_fake_google(lambda **_: types.SimpleNamespace(text="   "))
+    empty_res = client.describe_frame(frame)
+    assert empty_res.status == "error"
+    assert empty_res.description is None
+    assert "empty" in (empty_res.error or "").lower()
+
+    # 3. Malformed non-JSON text -> preserves raw text without fabricating objects
+    _install_fake_google(lambda **_: types.SimpleNamespace(text="Unstructured text {broken json"))
+    mal_res = client.describe_frame(frame)
+    assert mal_res.status == "ok"
+    assert mal_res.description == "Unstructured text {broken json"
+    assert mal_res.objects == []
+
+    # 4. Timeout / exception -> explicit status="unavailable", no fabricated description
+    def _raise_timeout(**_):
+        raise TimeoutError("Gemini request timed out")
+
+    _install_fake_google(_raise_timeout)
+    err_res = client.describe_frame(frame)
+    assert err_res.status == "unavailable"
+    assert err_res.description is None
+    assert "timed out" in (err_res.error or "").lower()
+
+
+def test_continuous_zone_membership_entry_dwell_exit_reentry(tmp_path: Path):
+    video_path = tmp_path / "zone_lifecycle.mp4"
+    writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 1.0, (320, 240))
+    # Frames: 0=outside, 1..4=inside (entry, 2 intermediate/dwell frames), 5=exit, 6=re-entry
+    positions = [(30, 100), (140, 100), (145, 100), (150, 100), (155, 100), (30, 100), (140, 100)]
+    for cx, cy in positions:
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        cv2.rectangle(frame, (cx, cy), (cx + 30, cy + 50), (25, 25, 220), -1)  # crimson -> person
+        writer.write(frame)
+    writer.release()
+
+    cfg = SecurityRulesConfig(
+        restricted_zones={"restricted_zone"},
+        spatial_zones=[
+            ZoneDefinition(
+                "restricted_zone",
+                [(100.0, 50.0), (250.0, 50.0), (250.0, 200.0), (100.0, 200.0)],
+                classes={"person"},
+                dwell_seconds=2.0,
+            )
+        ],
+        loitering_threshold_seconds=2.0,
+        restricted_hours_enabled=False,
+        alert_cooldown_seconds=0.0,
+    )
+    indexer = FrameIndexer(tmp_path / "zone_life.db")
+    try:
+        proc = DroneVideoProcessor(indexer=indexer, rules_config=cfg)
+        proc.process_video(video_path, session_id="s-zone", base_timestamp=1000.0, sample_every_n_frames=1, enable_vlm=False)
+        frames = indexer.search_frames(session_id="s-zone", limit=20)
+        zones = [f.zone for f in frames]
+        assert zones == [
+            "hover_monitoring",  # Frame 0: outside
+            "restricted_zone",   # Frame 1: zone_enter
+            "restricted_zone",   # Frame 2: intermediate frame (must NOT revert)
+            "restricted_zone",   # Frame 3: dwell reached
+            "restricted_zone",   # Frame 4: post-dwell still inside
+            "hover_monitoring",  # Frame 5: zone_exit
+            "restricted_zone",   # Frame 6: re-entry
+        ]
+    finally:
+        indexer.close()
