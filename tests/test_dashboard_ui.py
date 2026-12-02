@@ -8,7 +8,14 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from drone_analyst.config import ROOT
-from drone_analyst.dashboard.ui_helpers import build_telemetry_display_rows, compute_session_kpis
+from drone_analyst.dashboard import app as dashboard_app
+from drone_analyst.dashboard import ui_helpers
+from drone_analyst.dashboard.ui_helpers import (
+    build_telemetry_display_rows,
+    compute_session_kpis,
+    probe_system_health,
+    sync_streamlit_secrets_to_env,
+)
 from drone_analyst.indexer import FrameIndexer
 from drone_analyst.video_processor import DroneVideoProcessor, default_simulated_scenario
 
@@ -142,3 +149,132 @@ def test_streamlit_dashboard_navigation_sessions_alerts_and_agent(
     vid_chat = "\n".join(m.value for m in at.markdown).lower()
     assert "session=ui-vid-1" in vid_chat
     assert "white delivery van" not in vid_chat
+
+
+def test_root_streamlit_entrypoint_seeds_empty_db_once_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import importlib
+
+    entry_mod = importlib.import_module("streamlit_app")
+    assert hasattr(entry_mod, "render_dashboard")
+
+    fresh_db = tmp_path / "fresh_cloud.db"
+    monkeypatch.setenv("DRONE_ANALYST_DB_PATH", str(fresh_db))
+    monkeypatch.setenv("DRONE_ANALYST_ENABLE_API_HEALTH", "false")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("VLM_PROVIDER", "none")
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+
+    at = AppTest.from_file(str(ROOT / "streamlit_app.py"), default_timeout=25)
+    at.run()
+    assert not at.exception
+    md = "\n".join(m.value for m in at.markdown)
+    assert "demo-vid-patrol" in md or "demo-sim-patrol" in md
+    assert "STANDALONE (Direct DB)" in md
+
+    # Rerun must NOT create duplicate seeded sessions
+    at.run()
+    assert not at.exception
+
+    check_idx = FrameIndexer(fresh_db)
+    try:
+        sessions = check_idx.list_sessions()
+        sids = [s["session_id"] for s in sessions]
+        assert sorted(sids) == ["demo-sim-patrol", "demo-vid-patrol"]
+        proc = DroneVideoProcessor(indexer=check_idx)
+        assert dashboard_app.ensure_demo_data_initialized(check_idx, proc) is False
+    finally:
+        check_idx.close()
+
+
+def test_ensure_demo_data_does_not_seed_populated_db(tmp_path: Path):
+    db_file = tmp_path / "existing.db"
+    idx = FrameIndexer(db_file)
+    try:
+        proc = DroneVideoProcessor(indexer=idx)
+        proc.process_simulated_frames(default_simulated_scenario(), session_id="custom-existing")
+        assert dashboard_app.ensure_demo_data_initialized(idx, proc) is False
+        assert [s["session_id"] for s in idx.list_sessions()] == ["custom-existing"]
+    finally:
+        idx.close()
+
+
+def test_sync_streamlit_secrets_respects_env_and_never_requires_keys(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("GEMINI_API_KEY", "from-local-env")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("VLM_PROVIDER", raising=False)
+    monkeypatch.delenv("UNRELATED_SECRET", raising=False)
+
+    fake_secrets = {
+        "GEMINI_API_KEY": "from-cloud-secrets-must-not-overwrite",
+        "VLM_PROVIDER": "openai",
+        "openai": {"OPENAI_API_KEY": "from-nested-secrets"},
+        "UNRELATED_SECRET": "ignored",
+    }
+    monkeypatch.setattr(ui_helpers.st, "secrets", fake_secrets)
+    sync_streamlit_secrets_to_env()
+
+    import os
+
+    assert os.environ["GEMINI_API_KEY"] == "from-local-env"
+    assert os.environ["OPENAI_API_KEY"] == "from-nested-secrets"
+    assert os.environ["VLM_PROVIDER"] == "openai"
+    assert "UNRELATED_SECRET" not in os.environ
+
+    class _MissingSecrets:
+        def items(self):
+            raise FileNotFoundError("No secrets.toml")
+
+    monkeypatch.setattr(ui_helpers.st, "secrets", _MissingSecrets())
+    sync_streamlit_secrets_to_env()
+
+
+def test_cloud_diagnostics_avoids_repeated_localhost_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ui_helpers._API_HEALTH_CACHE.clear()
+    idx = FrameIndexer(tmp_path / "diag.db")
+    try:
+        calls = 0
+
+        def _fake_urlopen(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise OSError("connection refused")
+
+        monkeypatch.setattr(ui_helpers.urllib.request, "urlopen", _fake_urlopen)
+        monkeypatch.setenv("API_HOST", "127.0.0.1")
+        monkeypatch.setenv("API_PORT", "8000")
+        monkeypatch.delenv("DRONE_ANALYST_ENABLE_API_HEALTH", raising=False)
+        monkeypatch.delenv("STREAMLIT_SHARING_MODE", raising=False)
+
+        h1 = probe_system_health(idx, check_api=True)
+        h2 = probe_system_health(idx, check_api=True)
+        assert calls == 1
+        assert h1.api_label == "STANDALONE (Direct DB)"
+        assert h1.api_state == "cyan"
+        assert h2.api_label == "STANDALONE (Direct DB)"
+
+        # Explicit disable skips probing altogether
+        ui_helpers._API_HEALTH_CACHE.clear()
+        calls = 0
+        monkeypatch.setenv("DRONE_ANALYST_ENABLE_API_HEALTH", "false")
+        h3 = probe_system_health(idx, check_api=True)
+        assert calls == 0
+        assert h3.api_label == "STANDALONE (Direct DB)"
+
+        # Explicit enable reports UNREACHABLE warning when API is expected
+        ui_helpers._API_HEALTH_CACHE.clear()
+        monkeypatch.setenv("DRONE_ANALYST_ENABLE_API_HEALTH", "true")
+        h4 = probe_system_health(idx, check_api=True)
+        assert calls == 1
+        assert h4.api_label == "UNREACHABLE (:8000)"
+        assert h4.api_state == "warn"
+    finally:
+        idx.close()
+        ui_helpers._API_HEALTH_CACHE.clear()

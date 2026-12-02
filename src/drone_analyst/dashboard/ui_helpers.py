@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import os
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import cv2
+import streamlit as st
 
 from drone_analyst.config import get_db_path, load_security_config
 from drone_analyst.indexer import FrameIndexer
@@ -221,6 +223,87 @@ def compute_session_kpis(
     )
 
 
+_ALLOWED_SECRET_KEYS = frozenset(
+    {
+        "VLM_PROVIDER",
+        "VLM_MODEL",
+        "LLM_PROVIDER",
+        "LLM_MODEL",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "DRONE_ANALYST_DB_PATH",
+        "SECURITY_RULES_CONFIG",
+        "API_HOST",
+        "API_PORT",
+        "DRONE_ANALYST_ENABLE_API_HEALTH",
+        "DRONE_ANALYST_AUTO_SEED",
+    }
+)
+
+_API_HEALTH_CACHE: dict[str, tuple[float, str, str]] = {}
+_API_CACHE_ONLINE_TTL_SEC = 30.0
+_API_CACHE_OFFLINE_TTL_SEC = 300.0
+
+
+def sync_streamlit_secrets_to_env() -> None:
+    """Populate unset environment variables from `st.secrets` without overwriting `.env` or OS env."""
+    try:
+        secrets_obj = st.secrets
+        items = list(secrets_obj.items())
+    except Exception:
+        return
+
+    for key, val in items:
+        if key in _ALLOWED_SECRET_KEYS and isinstance(val, (str, int, float, bool)):
+            cleaned = str(val).strip()
+            if cleaned and not os.environ.get(key):
+                os.environ[key] = cleaned
+        elif isinstance(val, dict) or hasattr(val, "items"):
+            try:
+                nested_items = val.items()
+            except Exception:
+                continue
+            for sub_key, sub_val in nested_items:
+                if sub_key in _ALLOWED_SECRET_KEYS and isinstance(sub_val, (str, int, float, bool)):
+                    cleaned = str(sub_val).strip()
+                    if cleaned and not os.environ.get(sub_key):
+                        os.environ[sub_key] = cleaned
+
+
+def _is_cloud_standalone_runtime() -> bool:
+    if os.getenv("STREAMLIT_SHARING_MODE") or os.getenv("STREAMLIT_CLOUD"):
+        return True
+    return str(Path(__file__).resolve()).startswith("/mount/src/")
+
+
+def _check_api_endpoint(api_host: str, api_port: str, explicit: bool) -> tuple[str, str]:
+    cache_key = f"{api_host}:{api_port}:{explicit}"
+    now = time.monotonic()
+    cached = _API_HEALTH_CACHE.get(cache_key)
+    if cached is not None:
+        cached_at, label, state = cached
+        ttl = _API_CACHE_ONLINE_TTL_SEC if state == "ok" else _API_CACHE_OFFLINE_TTL_SEC
+        if (now - cached_at) < ttl:
+            return label, state
+
+    url = f"http://{api_host}:{api_port}/health"
+    try:
+        with urllib.request.urlopen(url, timeout=0.15) as resp:
+            if resp.status == 200:
+                res = (f"ONLINE (:{api_port})", "ok")
+            else:
+                res = (f"DEGRADED ({resp.status})", "warn")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        if explicit:
+            res = (f"UNREACHABLE (:{api_port})", "warn")
+        else:
+            res = ("STANDALONE (Direct DB)", "cyan")
+    _API_HEALTH_CACHE[cache_key] = (now, res[0], res[1])
+    return res
+
+
 def probe_system_health(indexer: FrameIndexer, check_api: bool = True) -> SystemHealthStatus:
     """Inspect real SQLite connectivity, optional FastAPI `/health`, and CV/VLM pipeline status."""
     db_path = Path(get_db_path())
@@ -232,24 +315,19 @@ def probe_system_health(indexer: FrameIndexer, check_api: bool = True) -> System
         db_label = f"ERROR ({db_path.name})"
         db_state = "crit"
 
-    api_host = os.getenv("API_HOST", "127.0.0.1")
-    api_port = os.getenv("API_PORT", "8000")
-    if not check_api:
-        api_label = "STANDALONE"
-        api_state = "muted"
+    api_host = os.getenv("API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    api_port = os.getenv("API_PORT", "8000").strip() or "8000"
+    api_health_flag = os.getenv("DRONE_ANALYST_ENABLE_API_HEALTH", "auto").strip().lower()
+    explicit_target = api_host != "127.0.0.1" or api_port != "8000"
+
+    if not check_api or api_health_flag in {"0", "false", "no", "off"}:
+        api_label, api_state = "STANDALONE (Direct DB)", "cyan"
+    elif api_health_flag in {"1", "true", "yes", "on"} or explicit_target:
+        api_label, api_state = _check_api_endpoint(api_host, api_port, explicit=True)
+    elif _is_cloud_standalone_runtime():
+        api_label, api_state = "STANDALONE (Direct DB)", "cyan"
     else:
-        url = f"http://{api_host}:{api_port}/health"
-        try:
-            with urllib.request.urlopen(url, timeout=0.35) as resp:
-                if resp.status == 200:
-                    api_label = f"ONLINE (:{api_port})"
-                    api_state = "ok"
-                else:
-                    api_label = f"DEGRADED ({resp.status})"
-                    api_state = "warn"
-        except (urllib.error.URLError, TimeoutError, OSError):
-            api_label = "OFFLINE (Direct DB)"
-            api_state = "warn"
+        api_label, api_state = _check_api_endpoint(api_host, api_port, explicit=False)
 
     provider, configured, _ = get_vlm_provider_status()
     cv_ver = getattr(cv2, "__version__", "unknown")

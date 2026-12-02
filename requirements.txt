@@ -1,0 +1,15 @@
+# Runtime dependencies for the Streamlit Community Cloud deployment (Python 3.12+)
+streamlit>=1.40,<2
+pandas>=2.1,<4
+pillow>=10.0,<14
+numpy>=2.0,<3
+opencv-python-headless>=4.10,<6
+pydantic>=2.12,<3
+PyYAML>=6.0,<7
+python-dotenv>=1.0,<2
+langchain>=1.0,<2
+langchain-core>=1.0,<2
+langchain-openai>=1.0,<2
+langchain-google-genai>=4.0,<5
+google-genai>=1.0,<4
+openai>=1.50,<4

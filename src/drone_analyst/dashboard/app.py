@@ -6,6 +6,7 @@ import base64
 import html
 import io
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from drone_analyst.dashboard.ui_helpers import (
     render_kpi_card_html,
     severity_badge_html,
     status_badge_html,
+    sync_streamlit_secrets_to_env,
 )
 from drone_analyst.indexer import FrameIndexer
 from drone_analyst.models import FrameRecord, SecurityAlert, SecurityEvent
@@ -47,6 +49,35 @@ NAV_PAGES: list[tuple[str, str]] = [
     ("Settings", "Patrol ingestion controls, VLM provider configuration, and active rule diagnostics"),
 ]
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+_SEED_LOCK = threading.Lock()
+
+
+def ensure_demo_data_initialized(
+    indexer: FrameIndexer,
+    processor: DroneVideoProcessor,
+) -> bool:
+    """Seed bundled simulated and demo video sessions once when the database is empty."""
+    auto_seed = os.getenv("DRONE_ANALYST_AUTO_SEED", "true").strip().lower()
+    if auto_seed in {"0", "false", "no", "off"}:
+        return False
+
+    with _SEED_LOCK:
+        if indexer.list_sessions():
+            return False
+        processor.process_simulated_frames(
+            default_simulated_scenario(),
+            session_id="demo-sim-patrol",
+        )
+        demo_path = resolve_project_path("datasets/demo/patrol_demo.mp4")
+        if demo_path.exists() and demo_path.is_file():
+            processor.process_video(
+                demo_path,
+                session_id="demo-vid-patrol",
+                sample_every_n_frames=10,
+                max_frames=18,
+                enable_vlm=False,
+            )
+        return True
 
 
 @st.cache_resource
@@ -735,7 +766,9 @@ def render_dashboard() -> None:
     )
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
+    sync_streamlit_secrets_to_env()
     indexer, processor, agent = get_services()
+    ensure_demo_data_initialized(indexer, processor)
     active_page = _render_sidebar(indexer)
     page_desc = dict(NAV_PAGES).get(active_page, "")
     sessions = indexer.list_sessions()
